@@ -29,7 +29,12 @@ Reporting rules ("honest benchmarks"):
     tool's best thread count is flagged when it is at the edge of the scanned range;
   * a table lists every step where CREST is not clearly faster (< 1.2x);
   * every failed attempt is listed, from the append-only attempts.jsonl (a resumed run
-    that later succeeded still shows its earlier failure).
+    that later succeeded still shows its earlier failure), in three tables: out of memory at the
+    per-run cap (``oom``), killed from outside the scope (``killed_external``) and other
+    failures; a table cell whose runs died names the status, the reason and the peak memory instead
+    of a bare "failed";
+  * a pass started on a host that failed the pre-flight (``--allow-dirty-host``) carries a
+    DIRTY HOST banner, from ``env/preflight.jsonl``.
 
 Statistics (per dataset, tool pair CREST vs scanpy, n = repeats, typically 5):
   median, IQR, min and max of wall time and peak RSS (absolute and minus the RSS at the
@@ -95,6 +100,14 @@ def load_runs(raw: Path) -> pl.DataFrame:
         row["quiet_violated"] = q.get("violated")
         row["quiet_flag"] = q.get("flag")
         row["process_wall_seconds"] = (r.get("harness") or {}).get("process_wall_seconds")
+        # why a run that did not finish died, and what limits it ran under (the driver records them in the run's JSON)
+        row["error"] = r.get("error")
+        for k in ("memory_cap_gb", "memory_peak_gb", "oom_kill_events"):
+            row[k] = r.get(k)
+        row["timeout_seconds"] = r.get("timeout_seconds", (r.get("harness") or {}).get("timeout_seconds"))
+        pb = r.get("pseudobulk_de") or {}
+        row["pb_design"], row["pb_strata"] = pb.get("design"), pb.get("n_strata")
+        row["pb_tested"], row["pb_skipped"] = pb.get("n_tested"), pb.get("n_skipped")
         dm = r.get("dataset_meta") or {}
         row["dataset_kind"], row["dataset_parent"] = dm.get("kind"), dm.get("parent")
         env = r.get("env") or {}
@@ -187,6 +200,32 @@ def _main_runs(df: pl.DataFrame) -> pl.DataFrame:
     prof = "full" if "full" in df["profile"].drop_nulls().to_list() else "core"
     d = df.filter(pl.col("profile") == prof)
     return d.filter(pl.col("threads") == d["threads"].max())
+
+
+STATUS_NAMES = {"oom": "oom (cap hit)", "killed_external": "killed_external", "failed": "failed", "error": "failed"}
+
+
+def failure_label(rows: pl.DataFrame) -> str:
+    """What to show in a table cell instead of a time when the runs of that cell died: the status, the reason in a few
+    words and the peak memory against the cap, with the thread count, e.g. ``oom (cap hit) @64: peak 91.7 of 92 GB``."""
+    out = []
+    for r in rows.sort("threads").iter_rows(named=True):
+        status = r.get("status")
+        peak, cap = r.get("memory_peak_gb"), r.get("memory_cap_gb")
+        mem = f"peak {peak:.1f} of {cap:g} GB" if peak is not None and cap else (f"peak {peak:.1f} GB" if peak is not None else None)
+        err = str(r.get("error") or "")
+        if status in ("oom", "killed_external"):
+            why = mem
+        elif err.startswith("timeout") or err == "timeout":
+            lim = r.get("timeout_seconds")
+            why = "timeout" + (f" after {lim / 3600:.1f} h" if lim else "")
+        else:
+            why = err.split(":", 1)[-1].strip()[:50] if err else None
+            why = "; ".join(x for x in (why, mem) if x) or None
+        label = f"{STATUS_NAMES.get(status, str(status))} @{r['threads']}" + (f": {why}" if why else "")
+        if label not in out:
+            out.append(label)
+    return "; ".join(out)
 
 
 def _no_controls(df: pl.DataFrame) -> pl.DataFrame:
@@ -297,8 +336,10 @@ def main_table(df: pl.DataFrame, ncpu: int | None = None, main_sets: dict | None
         row = {"dataset": ds, "n_cells": int(n or 0), "endpoint": endpoint}
         th = {}
         for t in TOOLS:
-            fail = _no_controls(df).filter((pl.col("dataset") == ds) & (pl.col("tool") == t) & (pl.col("status") != "ok")).height
+            bad = _no_controls(df).filter((pl.col("dataset") == ds) & (pl.col("tool") == t) & (pl.col("status") != "ok"))
+            fail = bad.height
             row[f"{t}_failed"] = fail
+            row[f"{t}_failure"] = failure_label(bad) if fail else None
             best, th[t] = _best_threads(samp, ds, t, main_sets.get(t))
             best_any, th_any = _best_threads(samp, ds, t)
             if not th[t]:
@@ -376,8 +417,14 @@ def module_table(df: pl.DataFrame) -> pl.DataFrame:
                 continue
             c = float(np.median(v["crest"]))
             sc = float(np.median(v["scanpy"])) if len(v["scanpy"]) else None
+            note = None
+            if s == "pseudobulk_deseq2" and "pb_tested" in ok.columns:       # how many strata the step tested, and under which design
+                pb = ok.filter((pl.col("dataset") == ds) & (pl.col("tool") == "crest") & pl.col("pb_strata").is_not_null())
+                if pb.height:
+                    r0 = pb.row(0, named=True)
+                    note = f"{r0['pb_tested']} of {r0['pb_strata']} strata tested, design {r0['pb_design'] or 'none'}"
             rows.append({"dataset": ds, "module": s, "crest_s": c, "scanpy_s": sc,
-                         "speedup": sc / c if sc else None, "n": len(v["crest"])})
+                         "speedup": sc / c if sc else None, "n": len(v["crest"]), "note": note})
     return pl.DataFrame(rows, infer_schema_length=None)
 
 
@@ -876,7 +923,7 @@ def compact_main(t: pl.DataFrame, settings_label: str = "default thread settings
                 row[f"{LABELS[tool]} best (s @ threads)"] = (f"{r[f'{tool}_best_time']:.3g} @ {r[f'{tool}_best_threads']}"
                                                              + (" ¶" if r.get(f"{tool}_best_edge") else ""))
             elif r.get(f"{tool}_failed"):
-                row[f"{LABELS[tool]} (s)"] = "failed"
+                row[f"{LABELS[tool]} (s)"] = r.get(f"{tool}_failure") or "failed"   # the status and the peak, not a bare "failed"
         if r.get("speedup") is not None:
             common = [int(x) for x in str(r["matched_threads"]).split()]
             row[f"matched, {settings_label} (threads: speed-up)"] = "; ".join(f"{p}: {rng(r, f'speedup_t{p}')}" for p in common)
@@ -953,6 +1000,88 @@ def _endpoint_note(endpoint: str) -> str:
     return ("**Endpoint: sum of the step timers** (`core_seconds`; interpreter start-up, imports, garbage collection "
             "between steps and result extraction excluded). This is the secondary endpoint; the primary one is "
             "the end-to-end process wall time.")
+
+
+def host_records(res: Path) -> list:
+    """The host pre-flight records of the pass: one line per start of the pass in ``env/preflight.jsonl`` (a continued pass
+    adds its own)."""
+    f = res / "env" / "preflight.jsonl"
+    if not f.exists():
+        return []
+    out = []
+    for line in f.read_text().splitlines():
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            continue
+    return out
+
+
+def dirty_host_banner(res: Path) -> str:
+    """A banner when any start of the pass was made with ``--allow-dirty-host`` although a pre-flight check failed."""
+    dirty = [r for r in host_records(res) if r.get("dirty_host_allowed")]
+    if not dirty:
+        return ""
+    failed = sorted({n for r in dirty for n in r.get("failed", [])})
+    return (f"> **DIRTY HOST: this pass was started with `--allow-dirty-host` although the host pre-flight failed "
+            f"({', '.join(failed) or 'see env/preflight.jsonl'}; {len(dirty)} start(s) of the pass).** The timings were not taken "
+            "on a quiet host and are not a result of the pre-registered protocol.\n\n")
+
+
+def pass_conditions(plan: dict) -> str:
+    """One line on the limits the pass ran under, from ``plan.json``."""
+    a = plan.get("args") or {}
+    if not a:
+        return ""
+    cap = a.get("memory_cap_gb")
+    to = a.get("timeout")
+    return ("Pass conditions: per-run memory cap " + (f"{cap:g} GB" if cap else "none") + "; time limit per run "
+            + (f"{to} s for every run (`--timeout`)" if to else "max(2 h, 2.5 x the expected time of the run), recorded as `timeout_seconds` in each run") + ".\n\n")
+
+
+KILL_KINDS = (("oom", "Out of memory at the per-run cap (`oom`)",
+               "The scope's own limit was hit: the kernel counted a kill in the scope and its peak reached 0.9 x the cap."),
+              ("killed_external", "Killed from outside the scope (`killed_external`)",
+               "SIGKILL while the scope stayed below its cap: systemd-oomd or the machine-wide out-of-memory killer acting on "
+               "pressure that other jobs caused. Not a result about the tool's memory use; the run is run again on resume."),
+              ("failed", "Other failures (`failed`)",
+               "A timeout, an error inside the run, or a SIGKILL whose origin the counters cannot tell."))
+
+
+def failed_runs_section(attempts: pl.DataFrame, df: pl.DataFrame) -> str:
+    """The failed-runs part of the report: oom, killed_external and failed apart, each attempt with its reason and peak memory."""
+    out = []
+    if attempts.height:
+        real = attempts.filter(~pl.col("status").is_in(["skipped", "flagged"]))
+        bad = real.filter(pl.col("status") != "ok")
+        ok_tags = set(real.filter(pl.col("status") == "ok")["tag"].to_list())
+        def of_kind(kind):    # anything that is neither oom nor killed_external is an ordinary failure
+            return bad.filter(pl.col("status") == kind) if kind != "failed" else bad.filter(~pl.col("status").is_in(["oom", "killed_external"]))
+
+        n = {k: of_kind(k).height for k, _, _ in KILL_KINDS}
+        out.append(f"{real.height} attempts in `attempts.jsonl` ({real.height - bad.height} ok, {bad.height} not ok: "
+                   f"{n['oom']} oom (cap hit), {n['killed_external']} killed_external, {n['failed']} failed; "
+                   f"{attempts.height - real.height} skipped on resume because already done, or flagged).\n\n")
+        for kind, title, note in KILL_KINDS:
+            part = of_kind(kind)
+            out.append(f"### {title}\n\n{note}\n\n")
+            if not part.height:
+                out.append("none\n\n")
+                continue
+            cols = [c for c in ("tool", "dataset", "profile", "threads", "repeat", "started", "reason", "memory_peak_gb",
+                                "memory_cap_gb", "timeout_seconds") if c in part.columns]
+            later = pl.Series("later succeeded", [t in ok_tags for t in part["tag"].to_list()])
+            out.append(md(part.select(cols).with_columns(later)) + "\n")
+    else:
+        out.append("(no attempts.jsonl: final status of each run only)\n\n")
+        fails = df.filter(pl.col("status") != "ok")
+        for kind, title, note in KILL_KINDS:
+            part = fails.filter(pl.col("status") == kind) if kind != "failed" else fails.filter(~pl.col("status").is_in(["oom", "killed_external"]))
+            out.append(f"### {title}\n\n")
+            cols = [c for c in ("tool", "dataset", "profile", "threads", "repeat", "status", "error", "memory_peak_gb", "memory_cap_gb")
+                    if c in part.columns]
+            out.append((md(part.select(cols)) if part.height else "none\n") + "\n")
+    return "".join(out)
 
 
 def main(argv=None):
@@ -1038,6 +1167,8 @@ def main(argv=None):
         if missing:
             fh.write(f"> **INCOMPLETE: {len(missing)} required result file(s) are missing** (`missing_files.txt`). "
                      "This is a draft, not a result.\n\n")
+        fh.write(dirty_host_banner(res))
+        fh.write(pass_conditions(plan_json))
         fh.write(f"{env}\n\n## Core workflow: CREST vs scanpy\n\n")
         fh.write(_endpoint_note(ep) + "\n\n")
         fh.write("Core workflow = read, QC filter, normalize + log1p, HVG, scale + PCA, neighbours, Leiden, UMAP, "
@@ -1164,20 +1295,7 @@ def main(argv=None):
         fh.write("\n## Warm-up failures\n\n" + (md(wf.select("tool", "dataset", "profile", "threads", "repeat",
                                                                "warmup_error")) if wf.height else "none\n"))
         fh.write("\n## Failed runs\n\n")
-        if attempts.height:
-            real = attempts.filter(~pl.col("status").is_in(["skipped", "flagged"]))
-            failed = real.filter(pl.col("status") != "ok")
-            ok_tags = set(real.filter(pl.col("status") == "ok")["tag"].to_list())
-            fh.write(f"{real.height} attempts in `attempts.jsonl` ({real.height - failed.height} ok, {failed.height} "
-                     f"failed; {attempts.height - real.height} skipped on resume because already ok, or flagged).\n\n")
-            if failed.height:
-                cols = [c for c in ("tool", "dataset", "profile", "threads", "repeat", "started", "reason")
-                        if c in failed.columns]
-                later = pl.Series("later succeeded", [t in ok_tags for t in failed["tag"].to_list()])
-                fh.write(md(failed.select(cols).with_columns(later)))
-        else:
-            fails = df.filter(pl.col("status") != "ok").select("tool", "dataset", "profile", "threads", "repeat", "status")
-            fh.write("(no attempts.jsonl: final status of each run only)\n\n" + (md(fails) if fails.height else "none\n"))
+        fh.write(failed_runs_section(attempts, df))
     print(f"report: {res / 'report.md'}")
 
 

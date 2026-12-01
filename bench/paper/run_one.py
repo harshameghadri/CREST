@@ -108,6 +108,7 @@ SEED_BASELINE = (1, 2)  # extra Leiden seeds, run after timing, saved with --sav
 SKIPPED: list = []
 THREADS = 0  # set from --threads (0 = all cores); scanpy's sc.settings.n_jobs
 N_JOBS = 0  # set from --n-jobs (0 = THREADS)
+NUMBA_THREADS = 0  # set from --numba-threads: the threads a scanpy run requests of numba's pool (0 = leave numba's default)
 
 
 def _meta(name: str, path: Path | None = None) -> dict:
@@ -137,12 +138,25 @@ def _obs_sidecar(path: Path):
 
 
 # --------------------------------------------------------------------------- scanpy
+def apply_numba_threads(n: int):
+    """Request ``n`` threads of numba's pool for this process and return the number requested (None: nothing to do).
+    The pool is ``NUMBA_NUM_THREADS``, which the driver sets to the run's thread count, so a request never exceeds it;
+    a cap such as ``numba_cap8`` is a request below the pool, not a smaller pool."""
+    if not n:
+        return None
+    import numba
+    n = max(1, min(int(n), int(numba.config.NUMBA_NUM_THREADS)))
+    numba.set_num_threads(n)
+    return n
+
+
 def scanpy_pipeline(path: Path, mon, profile: str, warm: bool = False, lean: bool = False) -> dict:
     """The scanpy workflow. ``lean`` is the memory-lean profile: the only difference is that the
     highly-variable-gene subset is taken in place instead of through a view and a copy (no
     computed value changes), so the full-gene matrix is not duplicated while the subset is made."""
     import scanpy as sc
     sc.settings.n_jobs = N_JOBS or THREADS  # pynndescent's kNN gets the same thread count as CREST's rayon pool
+    apply_numba_threads(NUMBA_THREADS)
     meta, out = _meta(path.stem, path), {}
     side = _obs_sidecar(path)
     with mon.track("read"):
@@ -271,16 +285,53 @@ def crest_pipeline(path: Path, mon, profile: str, backed=None, warm: bool = Fals
         samp, cond, con = meta.get("sample"), meta.get("condition"), meta.get("contrast")
         if samp and con and all(c in b.obs.columns for c in samp + [cond]) and meta.get("celltype") in b.obs.columns:
             with mon.track("pseudobulk_deseq2"):
-                design = "~ " + " + ".join(dict.fromkeys([s for s in samp if s != cond] + [cond]))
-                pb_bf = b
-                if meta.get("pb_levels_only"):  # many conditions: test only the contrast's two levels
-                    pb_bf = b.filter_cells(pl.col(cond).cast(pl.Utf8).is_in([str(con[1]), str(con[2])]))
-                crest.tl.pseudobulk_de(pb_bf, samp, design=design, contrast=tuple(con),
-                                       groupby=meta["celltype"], min_cells=10, quiet=True)
+                PB_INFO.clear()
+                PB_INFO.update(pseudobulk_step(b, samp, cond, tuple(con), meta["celltype"]), warm_up_run=bool(warm))
     out.update({"pca": b.obsm["X_pca"], "umap": b.obsm["X_umap"], "leiden": b.obs["leiden"].cast(int).to_numpy(),
                 "barcodes": b.obs["barcode"].to_numpy().astype(str)})
     LAST.update(tool="crest", obj=b)
     return out
+
+
+PB_INFO: dict = {}   # what the pseudobulk DE step decided and did in this run (written into the run's JSON)
+PB_MIN_CELLS = 10    # pseudobulk_de's min_cells: a (sample, stratum) with fewer cells is left out
+
+
+def pseudobulk_step(b, samp, cond, con, celltype) -> dict:
+    """Pseudobulk DESeq2 per cell type with the design chosen from the data (``protocol.pseudobulk_plan``): ``~ cond`` when no
+    donor contributes to both contrast levels, donor-blocked when donors are paired; a cell type without enough samples is
+    skipped with its reason, and one that fails inside the test is skipped too. The step never raises for data that cannot
+    support the model; it reports how many strata it tested. Returns the record kept in the run's JSON."""
+    import crest
+    import polars as pl
+    donors = [x for x in samp if x != cond]
+    levels = (str(con[1]), str(con[2]))
+    cols = [celltype, *donors, cond]
+    counts = (b.obs.select([pl.col(c).cast(pl.Utf8) for c in cols]).filter(pl.col(cond).is_in(list(levels)))
+              .group_by(cols).agg(pl.len().alias("n")))
+    rows = [(r[celltype], r[donors[0]] if len(donors) == 1 else tuple(r[d] for d in donors), r[cond], r["n"])
+            for r in counts.iter_rows(named=True)]
+    plan = protocol.pseudobulk_plan(rows, donors, cond, levels, PB_MIN_CELLS)
+    info = {"design": plan["design"], "paired": plan["paired"], "n_donors": plan["n_donors"],
+            "n_donors_both": plan["n_donors_both"], "contrast": list(con), "min_cells": PB_MIN_CELLS, "rule": plan["rule"],
+            "n_strata": plan["n_strata"], "n_tested": 0, "skipped": {k: v["reason"] for k, v in plan["strata"].items() if not v["tested"]}}
+    testable = [k for k, v in plan["strata"].items() if v["tested"]]
+    if testable:
+        sample_key = list(samp) if cond in samp else [*samp, cond]
+        sub = b.filter_cells(pl.col(celltype).cast(pl.Utf8).is_in(testable) & pl.col(cond).cast(pl.Utf8).is_in(list(levels)))
+        try:
+            res = crest.tl.pseudobulk_de(sub, sample_key, design=plan["design"], contrast=tuple(con), groupby=celltype,
+                                         min_cells=PB_MIN_CELLS, quiet=True)
+            info["n_tested"] = int(res["group"].n_unique()) if res.height else 0
+            info["skipped"].update({str(k): str(v)[:300] for k, v in (sub.uns.get("pseudobulk_de") or {}).get("skipped", {}).items()})
+        except ValueError as e:              # NotEstimableError: no stratum could be tested (anything else is a mistake)
+            if type(e).__name__ != "NotEstimableError":
+                raise
+            info["skipped"].update({k: str(e)[:300] for k in testable})
+    info["n_skipped"] = len(info["skipped"])
+    info["status"] = "tested" if info["n_tested"] else "not estimable: no stratum could be tested"
+    info["skipped"] = dict(list(info["skipped"].items())[:100])
+    return info
 
 
 def seed_baseline() -> np.ndarray | None:
@@ -394,7 +445,8 @@ def environment() -> dict:
         env["scanpy_n_jobs"] = sys.modules["scanpy"].settings.n_jobs
     if "numba" in sys.modules:
         nb = sys.modules["numba"]
-        env["numba_num_threads"] = nb.config.NUMBA_NUM_THREADS
+        env["numba_num_threads"] = nb.config.NUMBA_NUM_THREADS     # the pool (NUMBA_NUM_THREADS)
+        env["numba_threads_requested"] = NUMBA_THREADS or None      # what the harness asked of it
         env["numba_threading_layer_requested"] = os.environ.get("NUMBA_THREADING_LAYER")
         try:  # defined only once a parallel function has been compiled in this process
             env["numba_threading_layer"] = nb.threading_layer()
@@ -459,6 +511,8 @@ def main():
     ap.add_argument("--pin", action="store_true",
                     help="pin the process to the first --threads logical CPUs, physical cores first (Linux)")
     ap.add_argument("--n-jobs", type=int, default=0, help="scanpy's sc.settings.n_jobs (0 = --threads)")
+    ap.add_argument("--numba-threads", type=int, default=0,
+                    help="threads a scanpy run requests of numba's pool (numba.set_num_threads; 0 = numba's default)")
     ap.add_argument("--variant", default=protocol.DEFAULT_VARIANT, help="label of the thread-settings variant (recorded only)")
     ap.add_argument("--control", choices=protocol.CONTROLS, default=None,
                     help="label of a control run (never part of the headline); its files carry a suffix")
@@ -469,10 +523,11 @@ def main():
     ap.add_argument("--save-outputs", action="store_true")
     ap.add_argument("--scrublet-max-cells", type=int, default=0, help="skip Scrublet above this many cells")
     a = ap.parse_args()
-    global SCRUBLET_MAX, THREADS, N_JOBS
+    global SCRUBLET_MAX, THREADS, N_JOBS, NUMBA_THREADS
     SCRUBLET_MAX = a.scrublet_max_cells
     THREADS = a.threads or (os.cpu_count() or 1)
     N_JOBS = a.n_jobs
+    NUMBA_THREADS = a.numba_threads
     path, out = Path(a.data), Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     pin_cpus = None
@@ -551,6 +606,7 @@ def main():
               "baseline_rss_gb": mon.baseline_rss / 1e9, "peak_rss_gb": peak,
               "peak_rss_minus_baseline_gb": None if peak is None else peak - mon.baseline_rss / 1e9,
               "usage": usage, "steps": mon.steps, "skipped_steps": SKIPPED, "env": env_rec,
+              "pseudobulk_de": dict(PB_INFO) if PB_INFO and not PB_INFO.get("warm_up_run") else None,
               "params": {"normalize_target_sum": NORMALIZE_TARGET_SUM, "scale_max_value": SCALE_MAX_VALUE,
                          "n_hvg": N_HVG, "n_pcs": N_PCS, "n_neighbors": N_NEIGHBORS}}
     (out / f"{tag}.json").write_text(json.dumps(report, indent=1, default=float))

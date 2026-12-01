@@ -160,6 +160,22 @@ headline rule) are fixed before it in `bench/paper/PREREGISTRATION.md`.
   reported next to the idiomatic one in its own table.
 * **Monitoring.** RSS every 50 ms, per-core utilisation and clock speed, RAPL energy where
   available, and per-step wall and CPU time.
+* **Host pre-flight.** A timed pass first checks the machine (`bench/paper/preflight.py`; `crest_paper_bench.sh --preflight-only`
+  prints the table and exits). It needs the systemd-oomd service and socket inactive (or `ManagedOOMMemoryPressure` of `user@.service`
+  not `kill`), swap in use below 1 GB, `MemAvailable` of at least the per-run memory cap plus 10 GB, a 1-minute load average below 1.0,
+  and no process other than the driver and its parents holding more than 2 GB resident; the five biggest consumers (R sessions,
+  gnome-shell and containers included) are always listed. A failed check stops the pass and prints the commands that fix it.
+  `--allow-dirty-host` overrides; the override is written to `meta.json` and `env/preflight.jsonl` and flagged in the report's header.
+* **Timeouts.** Each run gets `max(2 h, 2.5 x its expected time)`, the expected time being the end-to-end time measured in the
+  shake-down of the protocol for that tool, dataset, profile and thread count (`protocol.EXPECTED_SECONDS`; the unmeasured points are
+  extrapolated and named in `protocol.EXTRAPOLATED`); `--timeout SECONDS` gives every run the same limit. The limit is recorded in each
+  run's JSON and in `attempts.jsonl`.
+* **Pseudobulk DESeq2 design.** The module step chooses its design from the data: `~ condition` when no donor contributes to both
+  contrast levels (the COVID atlas has one sample per donor), the donor-blocked `~ donor + condition` when donors are paired (Kang, Parse). A
+  cell type without enough samples (both levels present, at least 2 residual degrees of freedom) is skipped with its reason, never an
+  error; the report says how many strata were tested.
+* **Dataset verification** is not repeated on a continued pass: a dataset whose file SHA-256 equals a successful record in the
+  results directory's `env/verification.json` is skipped (`--skip-verify` leaves the check out).
 * **Failures are data.** Out-of-memory kills and timeouts are recorded as unfinished runs with
   the reason, never dropped. With `--memory-cap-gb N` (the driver's default is three quarters of the RAM) every run starts in
   its own memory scope (`systemd-run --user --scope`, `MemoryMax` = the cap, swap off), under a wrapper that reads the

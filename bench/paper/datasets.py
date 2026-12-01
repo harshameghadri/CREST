@@ -13,7 +13,10 @@ Independent conversion. The 10x MTX datasets are converted with ``scipy.io.mmrea
 parsing, not with CREST's reader, so a reader defect cannot be baked into the file both tools read.
 ``--verify`` checks every converted file count for count (equal CSR arrays, gene and barcode names):
 against the source files read by scipy, against ``scanpy.read_10x_mtx`` / ``scanpy.read_10x_h5``, and
-CREST's own readers against the independent read. It exits non-zero on any mismatch.
+CREST's own readers against the independent read. It exits non-zero on any mismatch. Each record in
+``verification.json`` carries the SHA-256 of the converted file (and of the parent file of a subsample);
+``--verify --skip-verified FILE`` does not read a dataset back again when FILE holds a successful record of the
+same SHA-256 (a continued benchmark pass uses this to avoid repeating the check of an unchanged panel).
 
 Real subsamples. ``<parent>_sub<N>`` (N cells, e.g. ``neurons_1m_sub100k``) is a seeded random subset of a
 real dataset; the subsets of one parent and seed are nested (they are prefixes of one random
@@ -180,6 +183,18 @@ def _sha256(path: Path) -> str:
         while chunk := f.read(1 << 24):
             h.update(chunk)
     return h.hexdigest()
+
+
+_SHA_MEMO: dict = {}
+
+
+def _sha256_memo(path: Path) -> str:
+    """``_sha256`` once per (path, size, mtime) in this process: a parent file is hashed once for all its subsamples."""
+    st = Path(path).stat()
+    key = (str(path), st.st_size, st.st_mtime_ns)
+    if key not in _SHA_MEMO:
+        _SHA_MEMO[key] = _sha256(Path(path))
+    return _SHA_MEMO[key]
 
 
 def download(url: str, dest: Path, size: int | None, retries: int = 5) -> None:
@@ -1000,6 +1015,11 @@ def verify_dataset(name: str, data_dir: Path, reader_max_nnz: int | None = None)
     data_dir = Path(data_dir)
     h5 = data_dir / f"{name}.h5"
     res = {"dataset": name, "kind": dataset_kind(name), "h5": h5.name, "checks": []}
+    spec0 = subset_spec(name)
+    if h5.exists():
+        res["h5_sha256"] = _sha256_memo(h5)
+        if spec0 and (data_dir / f"{spec0[0]}.h5").exists():
+            res["parent_sha256"] = _sha256_memo(data_dir / f"{spec0[0]}.h5")
     if not h5.exists():
         res["checks"].append(_check("converted file exists", [f"{h5} is missing"]))
     else:
@@ -1026,7 +1046,30 @@ def verify_dataset(name: str, data_dir: Path, reader_max_nnz: int | None = None)
         except Exception as e:  # noqa: BLE001
             res["checks"].append(_check("verification ran", [f"{type(e).__name__}: {e}"]))
     res["ok"] = all(c["ok"] for c in res["checks"])
+    res["verified_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     return res
+
+
+def verification_still_valid(record: dict | None, name: str, data_dir: Path) -> tuple[bool, str]:
+    """(True, why) when ``record`` (from a ``verification.json``) is a successful verification of the file that is on disk now:
+    the SHA-256 of the converted file, and of the parent file of a subsample, are the recorded ones. A record without a
+    SHA-256 (written before it was recorded), a failed one and a changed file are not valid."""
+    data_dir = Path(data_dir)
+    h5 = data_dir / f"{name}.h5"
+    if not record or record.get("ok") is not True:
+        return False, "no successful record"
+    if not record.get("h5_sha256"):
+        return False, "the record has no file sha256"
+    if not h5.exists():
+        return False, f"{h5.name} is missing"
+    if _sha256_memo(h5) != record["h5_sha256"]:
+        return False, f"{h5.name} changed since it was verified"
+    spec = subset_spec(name)
+    if spec:
+        parent = data_dir / f"{spec[0]}.h5"
+        if not record.get("parent_sha256") or not parent.exists() or _sha256_memo(parent) != record["parent_sha256"]:
+            return False, f"the parent {parent.name} is not the one the subsample was verified against"
+    return True, f"same sha256 {record['h5_sha256'][:12]}, verified {record.get('verified_utc', 'earlier')}"
 
 
 # --------------------------------------------------------------------------- provenance manifest
@@ -1081,6 +1124,9 @@ def main():
     ap.add_argument("--inspect", metavar="H5AD", help="print the layout of an .h5ad and exit")
     ap.add_argument("--verify", action="store_true",
                     help="check the converted files count for count against independent readers; non-zero exit on a mismatch")
+    ap.add_argument("--skip-verified", metavar="FILE", default=None,
+                    help="with --verify: do not verify a dataset again when FILE (a verification.json) holds a successful "
+                         "record of the same file sha256")
     ap.add_argument("--reader-max-nnz", type=int, default=None, metavar="N",
                     help=f"with --verify: a file with more than N non-zeros is read back by scanpy and CREST in blocks of whole "
                          f"cells (default {READER_CHECK_MAX_NNZ:,}; 0 = the whole file at once)")
@@ -1115,7 +1161,17 @@ def main():
     failed = False
     if a.verify:
         results = []
+        earlier = {}
+        if a.skip_verified and Path(a.skip_verified).exists():
+            earlier = {v["dataset"]: v for v in json.loads(Path(a.skip_verified).read_text())}
         for n in names:
+            valid, why = verification_still_valid(earlier.get(n), n, data_dir) if earlier else (False, "")
+            if valid:
+                print(f"== verify {n}: skipped, verified earlier ({why})")
+                results.append(earlier[n])
+                continue
+            if earlier and n in earlier:
+                print(f"   (verifying {n} again: {why})")
             r = verify_dataset(n, data_dir, a.reader_max_nnz)
             results.append(r)
             print(f"== verify {n}: {'ok' if r['ok'] else 'MISMATCH'}")
