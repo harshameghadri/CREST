@@ -52,6 +52,9 @@ Design choices for publishable numbers:
   or the machine-wide out-of-memory killer acting on pressure that other jobs caused); both records carry the cap and the
   peak, and the pass goes on. A resumed pass keeps an ``oom`` result that was obtained at the same cap and runs every other
   unfinished run again, ``killed_external`` and ``failed`` included;
+* timeout: every run gets ``max(2 h, 2.5 x its expected time)``, the expected time being the end-to-end time measured in the
+  shake-down of the protocol for that (tool, dataset, profile, thread count) (``protocol.run_timeout``); ``--timeout SECONDS``
+  gives every run the same limit instead. The limit is written into the run's JSON and into ``attempts.jsonl``;
 * the plan is resumable: runs whose JSON already exists with status ok are skipped;
 * every attempt (ok, failed, timed out, skipped on resume) is appended to
   ``attempts.jsonl``, which is never truncated: a resume that succeeds on retry does not
@@ -335,6 +338,18 @@ def oom_result_stands(prev: dict, cap: float | None) -> bool:
                 and peak is not None and peak >= OOM_PEAK_FRACTION * cap)
 
 
+def run_limit(job: dict, a) -> dict:
+    """The timeout of one run: ``--timeout`` when given, else ``protocol.run_timeout`` (scaled to the dataset and the thread
+    count; the planner's cost model stands in for a dataset that was not measured). ``{"seconds", "basis", ...}``."""
+    if getattr(a, "timeout", 0):
+        return {"seconds": int(a.timeout), "basis": "--timeout", "expected_seconds": None}
+    try:
+        fallback = estimate_seconds(job)
+    except KeyError:
+        fallback = None
+    return protocol.run_timeout(job["tool"], job["dataset"], job["profile"], job["threads"], fallback_seconds=fallback)
+
+
 def _own_result(js: Path, t0: float) -> dict | None:
     """The JSON record this attempt wrote, or None when it left none. A file older than the attempt belongs to an
     earlier attempt (a killed run writes nothing) and must not give the new failure the old one's reason."""
@@ -370,7 +385,8 @@ def run(job: dict, a, log_dir: Path, raw: Path | None = None, force: bool = Fals
     cmd = [sys.executable, str(HERE / "run_one.py"), "--tool", job["tool"], "--data",
            str(Path(a.data_dir) / f"{job['dataset']}.h5"), "--out", str(raw), "--profile", job["profile"],
            "--threads", str(job["threads"]), "--repeat", str(job["repeat"]), "--variant", str(job.get("variant")),
-           "--n-jobs", str(job["settings"]["n_jobs"]), "--sample-interval", str(getattr(a, "sample_interval", 0.05))]
+           "--n-jobs", str(job["settings"]["n_jobs"]), "--numba-threads", str(job["settings"]["numba_threads"]),
+           "--sample-interval", str(getattr(a, "sample_interval", 0.05))]
     if job["pin"]:
         cmd.append("--pin")
     if job.get("control"):
@@ -387,12 +403,14 @@ def run(job: dict, a, log_dir: Path, raw: Path | None = None, force: bool = Fals
         report = log_dir / f"{tag}.scope.json"
         report.unlink(missing_ok=True)
         cmd = scope_command(cmd, cap, unit, getattr(a, "cpu_weight", None), report)
+    limit = run_limit(job, a)
+    lim = {"timeout_seconds": limit["seconds"], "timeout_basis": limit["basis"]}
     t0 = time.time()
     env["CREST_BENCH_SPAWN_TIME"] = repr(t0)   # run_one measures its start-up from here
     with open(log_dir / f"{tag}.log", "w") as lf:
         p = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, env=env, start_new_session=True)
         try:
-            rc = p.wait(timeout=a.timeout)
+            rc = p.wait(timeout=limit["seconds"])
         except subprocess.TimeoutExpired:
             os.killpg(p.pid, signal.SIGKILL)
             p.wait()
@@ -403,9 +421,9 @@ def run(job: dict, a, log_dir: Path, raw: Path | None = None, force: bool = Fals
         quiet = own.get("quiet") or {}
         if own:  # what the planner decided, next to what the process measured of itself
             own["harness"] = {"process_wall_seconds": el, "settings": job["settings"], "pin_planned": job["pin"],
-                              "env": protocol.settings_env(job["settings"])}
+                              "env": protocol.settings_env(job["settings"]), **lim}
             js.write_text(json.dumps(own, indent=1, default=float))
-        _log_attempt(a, {**rec, "status": "ok", "returncode": 0, "seconds": el,
+        _log_attempt(a, {**rec, "status": "ok", "returncode": 0, "seconds": el, **lim,
                          "median_foreign_busy_cores": quiet.get("median_foreign_busy_cores"),
                          "quiet_violation": bool(quiet.get("violated"))})
         return "ok"
@@ -417,9 +435,9 @@ def run(job: dict, a, log_dir: Path, raw: Path | None = None, force: bool = Fals
         js.write_text(json.dumps({**(own or {}), "tool": job["tool"], "dataset": job["dataset"], "threads": job["threads"],
                                   "repeat": job["repeat"], "profile": job["profile"], "status": status,
                                   "control": job.get("control"), "variant": job.get("variant"), "error": reason,
-                                  **mem, "oom_kill_events": counters.get("oom_kill"), "total_seconds": el,
+                                  **mem, "oom_kill_events": counters.get("oom_kill"), **lim, "total_seconds": el,
                                   "steps": (own or {}).get("steps", {})}, indent=1, default=float))
-        _log_attempt(a, {**rec, "status": status, "returncode": rc, "reason": reason, **mem,
+        _log_attempt(a, {**rec, "status": status, "returncode": rc, "reason": reason, **mem, **lim,
                          "oom_kill_events": counters.get("oom_kill"), "seconds": el, "log": str(log_dir / f"{tag}.log")})
         return f"{status}: {reason}"
     if own is not None and own.get("status") == "error" and own.get("error"):
@@ -428,9 +446,9 @@ def run(job: dict, a, log_dir: Path, raw: Path | None = None, force: bool = Fals
         js.write_text(json.dumps({"tool": job["tool"], "dataset": job["dataset"], "threads": job["threads"],
                                   "repeat": job["repeat"], "profile": job["profile"], "status": "failed",
                                   "control": job.get("control"), "variant": job.get("variant"),
-                                  "error": reason, **mem, "total_seconds": el, "steps": {}}, indent=1))
+                                  "error": reason, **mem, **lim, "total_seconds": el, "steps": {}}, indent=1))
     _log_attempt(a, {**rec, "status": "failed", "returncode": rc if rc != "timeout" else None, "reason": reason,
-                     **mem, "seconds": el, "log": str(log_dir / f"{tag}.log")})
+                     **mem, **lim, "seconds": el, "log": str(log_dir / f"{tag}.log")})
     return f"failed: {reason}"
 
 
@@ -551,7 +569,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--threads-scan", nargs="*", type=int, default=[])
     ap.add_argument("--thread-dataset", default=None)
     ap.add_argument("--scanpy-max-cells", type=int, default=0)
-    ap.add_argument("--timeout", type=int, default=7200)
+    ap.add_argument("--timeout", type=int, default=0, metavar="SECONDS",
+                    help="the same time limit for every run (default 0: each run gets max(2 h, 2.5 x its expected time), "
+                         "protocol.run_timeout)")
     ap.add_argument("--memory-cap-gb", type=float, default=0,
                     help="start every run in its own memory scope of this many GB (systemd-run --user --scope; 0 = no cap): "
                          "a run that hits the cap is recorded as status 'oom', one that is killed from outside while "
@@ -583,12 +603,15 @@ def main():
     logs.mkdir(parents=True, exist_ok=True)
     runs = plan(a)
     est = sum(estimate_seconds(j) for j in runs)
+    limits = [run_limit(j, a) for j in runs]
+    exp = sum(l["expected_seconds"] if l.get("expected_seconds") is not None else estimate_seconds(j) for j, l in zip(runs, limits))
     ncpu = os.cpu_count() or 1
     main_threads, ooc_threads = resolve_threads(a, ncpu)
     args = {k: v for k, v in vars(a).items() if k != "tuning_data"}
     (out / "plan.json").write_text(json.dumps({
         "args": args, "runs": runs, "estimated_hours": est / 3600, "ncpu": ncpu, "main_threads": main_threads,
         "ooc_threads": ooc_threads, "tuning": a.tuning_data, "pin_policy": protocol.PIN_POLICY,
+        "expected_hours_measured": exp / 3600, "max_timeout_hours": max((l["seconds"] for l in limits), default=0) / 3600,
         "quiet": {"max_foreign_busy_cores": protocol.QUIET_MAX_FOREIGN_CORES, "max_reruns": protocol.QUIET_MAX_RERUNS},
         "variants": {t: list(v) for t, v in VARIANTS.items()}}, indent=1))
     kinds = {}
@@ -597,6 +620,9 @@ def main():
         kinds[(k, j["tool"])] = kinds.get((k, j["tool"]), 0) + 1
     print(f"{len(runs)} runs planned ({a.repeats} repeats, interleaved, seed {a.seed}); "
           f"rough wall time {est / 3600:.1f} h (+-50%; calibrated on a 32-core Threadripper)")
+    print(f"expected from the shake-down measurements: {exp / 3600:.1f} h; longest per-run timeout "
+          f"{max((l['seconds'] for l in limits), default=0) / 3600:.1f} h"
+          + (f" (--timeout {a.timeout}: the same for every run)" if a.timeout else ""))
     for (k, t), c in sorted(kinds.items()):
         print(f"  {c:5d}  {t:11s} {k}")
     if a.dry_run:

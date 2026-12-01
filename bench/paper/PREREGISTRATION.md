@@ -42,7 +42,11 @@ same commit before the run starts (`logs/cargo_test.log`, `logs/pytest.log`).
 
 Every converted file is checked count for count against independent readers (`datasets.py --verify`: scipy for the
 MTX sources, scanpy's readers, and CREST's readers against the independent read; the h5ad sources and the
-subsamples against their parents). A mismatch stops the run. The MTX sets are converted with scipy, not with CREST's
+subsamples against their parents). A mismatch stops the run. Every verification record carries the SHA-256 of the file it was
+made on; a continued pass (same results directory) does not read a dataset back again when the directory's `env/verification.json`
+holds a successful record of the same SHA-256 (`datasets.py --verify --skip-verified`; for a subsample also of the same parent file),
+and `crest_paper_bench.sh --skip-verify` leaves the check out altogether. The mode used is recorded in `meta.json`
+(`dataset_verification`). The MTX sets are converted with scipy, not with CREST's
 reader. The licence of a dataset is not filled in by any script: it is read at the data provider and entered here.
 
 | dataset | role | cells | source (from the registry) | licence | retrieved | source sha256 | converted sha256 | check |
@@ -102,7 +106,7 @@ wherever its 9.7M cells are mentioned.
 
   | tool | variants |
   |---|---|
-  | scanpy | `default`; `blas1` (BLAS and OpenMP threads 1); `numba_cap8` (numba threads at most 8); `workqueue` (`NUMBA_THREADING_LAYER=workqueue`) |
+  | scanpy | `default`; `blas1` (BLAS and OpenMP threads 1); `numba_cap8` (numba is asked for at most 8 threads, and so is scanpy's `n_jobs`, which pynndescent turns into a numba thread count; the pool stays at *p*, so the request is never above it); `workqueue` (`NUMBA_THREADING_LAYER=workqueue`) |
   | CREST | `default`; `blas1`; `rayon_cap8` (rayon threads at most 8); `rayon_half` (rayon threads p/2) |
 
   PENDING: further scanpy configurations that the chosen scanpy version supports (for example another Wilcoxon
@@ -165,13 +169,21 @@ wherever its 9.7M cells are mentioned.
 * Only violating runs are re-run, **once**, at the end of the pass (`quiet_pass`); the first attempt's files are kept in
   `raw/_quiet/`. A cell that violates twice is kept with its flag and its load in the report; it is not dropped and not
   re-run again. FILL: the machine's arrangement for an exclusive window (agreed no-job period or cgroup).
+* **Host pre-flight** (`bench/paper/preflight.py`; the driver runs it before any other work of a timed pass, and
+  `--preflight-only` prints the table and exits). The pass starts only when: (1) the systemd-oomd service and socket are inactive
+  (or `ManagedOOMMemoryPressure` of `user@.service` is not `kill`); (2) swap in use is below 1 GB; (3) `MemAvailable` is at least the
+  per-run memory cap plus 10 GB; (4) the 1-minute load average is below 1.0; (5) no process other than the driver and its parents
+  holds more than 2 GB resident. The five biggest consumers are always listed with name and RSS (R sessions, gnome-shell and
+  containers included). A failed check stops the pass and prints the commands that fix it. `--allow-dirty-host` overrides: the
+  override is written to `meta.json` (`allow_dirty_host`, `preflight`) and to `env/preflight.jsonl` (one line per start of the pass)
+  and flagged in the report's header, and a pass made that way is not a result of the pre-registered protocol.
 
 ## 11. Failures and required files
 
 * A CREST or R failure on a dataset is a reported result, unless the problem is critical by the release rules (silently
   wrong results on plausible input, a crash on plausible input, or a false published claim); then the code is fixed before
   the run, not during it.
-* Out-of-memory kills and timeouts (`--timeout`, FILL) are recorded as unfinished runs with their reason. Every run starts in its own
+* Out-of-memory kills and timeouts are recorded as unfinished runs with their reason. Every run starts in its own
   memory scope (`systemd-run --user --scope`, `MemoryMax` = the cap, swap off), so that one run's kill ends that run only, and runs
   under a small wrapper (`scope_report.py`) that writes the scope's cgroup counters (`memory.events`, `memory.peak`) before the scope
   disappears. Per-run memory cap: FILL (`--memory-cap-gb`; default 3/4 of the RAM, 92 GB on the 123 GB workstation of the shake-down).
@@ -182,6 +194,31 @@ wherever its 9.7M cells are mentioned.
   pressure that other processes caused. Both records carry the cap and the scope's peak. `failed` for every other unfinished run: an
   exit code that is not a kill, a timeout (never `oom`), and a SIGKILL whose origin the counters cannot tell (no scope, no counters).
   A `killed_external` run says nothing about the tool's memory use and is not reported as an out-of-memory result.
+* **Timeout of a run** = max(2 h, 2.5 x the expected time of that run). The expected end-to-end time is the one measured in the
+  shake-down of this protocol (best-grid mode, one repeat, the 15 datasets, the 64-thread workstation) for the same tool, dataset,
+  profile and thread count (`protocol.EXPECTED_SECONDS`), interpolated on log-log axes between measured thread counts; scanpy-lean
+  is the scanpy line, a module (full-profile) run that was not measured is 3 x the core run, and a dataset that is not in the
+  shake-down takes the planner's estimate. Points that the shake-down could not measure are extrapolated and named
+  (`protocol.EXTRAPOLATED`): CREST on `parse_pbmc` (9.7M cells) at 1 thread, whose run hit the shake-down's fixed 2 h limit (its
+  64-thread time of 1,395 s times the 1-thread / 64-thread ratio 822 / 73 = 11.3 measured on `parse_pbmc_1m`: 15,709 s expected,
+  a limit of 10.9 h); scanpy on `neurons_1m` (the times of `neurons_1m_sub500k` scaled by the cell ratio 2.61); and out-of-core CREST at
+  1 thread (its 64-thread time times the in-memory CREST ratio of the same dataset). 2.5 leaves room for a loaded host or a slow disk and
+  still ends a hung process in bounded time. `--timeout SECONDS` gives every run the same limit instead. The limit of each run is
+  recorded in its JSON (`timeout_seconds`, `timeout_basis`) and in `attempts.jsonl`; the planner prints the expected total and the
+  longest limit.
+* **Pseudobulk DESeq2 design (module step).** The design is chosen from the data (`protocol.pseudobulk_plan`): `~ condition` when no
+  donor contributes to both contrast levels (one sample per donor and group, as in `covid_stephenson`: a donor term would be
+  collinear with the condition and the model not full rank); the donor-blocked `~ donor + condition` when donors are paired (`kang`,
+  the Parse sets). A cell-type stratum is tested only when both levels have a sample of at least 10 cells and at least 2 residual
+  degrees of freedom remain; otherwise it is skipped and the reason recorded. A stratum that cannot be tested is never an error: the run's
+  JSON (`pseudobulk_de`) and the report give the design and the number of strata present, tested and skipped, with each skip's reason.
+  Provisional counts from the cell tables of the panel (all cells, before the QC filter): `kang` 8 of 8 strata (`~ ind + stim`),
+  `covid_stephenson` 37 of 43 (`~ Status`; six strata have no Healthy sample), and for the Parse sets, all `~ donor + cytokine` (the
+  12 donors are paired in every subsample), `parse_pbmc_sub250k` 8 of 15, `parse_pbmc_sub500k` 11 of 16, `parse_pbmc_1m` 13 of 17 and
+  `parse_pbmc` 16 of 18. The step runs on every dataset that has donor, condition and cell-type columns, the real subsamples
+  included, because their pairing holds although their strata thin out; as the number of tested strata differs between sizes, the
+  time of this step is a module measurement per dataset and is not used in any scaling statement. The neuron subsamples have no
+  donor column and skip the step.
 * **Resume.** An `oom` result obtained at the same cap, whose own record shows a peak of at least 0.9 x the cap, is kept. Every
   other unfinished run, `killed_external` and `failed` included, is run again; every attempt stays in `attempts.jsonl`.
 * **Required result files** per planned (tool, dataset, threads, repeat): its JSON always; for a successful run also its

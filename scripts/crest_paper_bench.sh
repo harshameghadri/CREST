@@ -70,11 +70,17 @@
 #                          is recorded as status 'oom', one that is killed from outside while the scope is far below its cap
 #                          (systemd-oomd, the machine-wide killer) as 'killed_external', and the pass goes on (default auto: 3/4 of
 #                          the RAM; 0 = no cap)
+#   --skip-verify          do not read the converted datasets back again. Without it, a results directory that already holds
+#                          env/verification.json skips every dataset whose file sha256 is the recorded, successfully verified one
+#   --preflight-only       run the host checks of a timed pass (systemd-oomd, swap, free memory, load, big foreign processes),
+#                          print the table and exit; a timed pass runs the same checks first and stops when one fails
+#   --allow-dirty-host     start although a host check fails; recorded in meta.json and flagged in the report's header
 #   --allow-incomplete     write a draft report although required result files are missing
 #   --module-repeats K     repeats of the optional-module runs       (default: 3; 2 in the quick/smoke tiers)
 #   --scrublet-max-cells N skip Scrublet in module runs above N cells (default: 150000; 0 = never skip)
 #   --scanpy-max-cells N   skip scanpy above N cells (0 = never; default: from RAM, ~12.5k cells per GB)
-#   --timeout SEC          per-run limit                             (default: 7200)
+#   --timeout SEC          the same time limit for every run (default: each run gets max(2 h, 2.5 x its expected time), the expected
+#                          time from the shake-down measurements, bench/paper/protocol.py; recorded in every run's JSON)
 #   --python X.Y           Python for the venv                       (default: 3.11)
 #   --profile P            full = core workflow + separate module runs; core = core only (default: full)
 #   --no-pin               do not pin any run to cores (the default pins every run, physical cores first)
@@ -105,7 +111,7 @@ REPEATS=""
 THREADS=""
 THREAD_DS=""
 SCANPY_MAX=""
-TIMEOUT=7200
+TIMEOUT=0
 PYVER="3.11"
 PROFILE="full"
 MAIN_THREADS=""
@@ -115,7 +121,7 @@ SCRUBLET_MAX=150000
 PILOT=0; PILOT_DS=""; CONTROLS="__default__"; LEAN=0; ALLOW_INCOMPLETE=0
 GRID_MODE="full"; STAMP_ARG=""; MEM_CAP="auto"
 NO_PIN=0; SKIP_TESTS=0; SKIP_MODULES=0; SKIP_SCAN=0; SKIP_BUILD=0; INSTALL_UV=0; INSTALL_RUST=0
-LIST=0; DRY=0
+LIST=0; DRY=0; SKIP_VERIFY=0; PREFLIGHT_ONLY=0; ALLOW_DIRTY=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -148,11 +154,14 @@ while [[ $# -gt 0 ]]; do
     --skip-modules) SKIP_MODULES=1; shift ;;
     --skip-thread-scan) SKIP_SCAN=1; shift ;;
     --skip-build) SKIP_BUILD=1; shift ;;
+    --skip-verify) SKIP_VERIFY=1; shift ;;
+    --preflight-only) PREFLIGHT_ONLY=1; shift ;;
+    --allow-dirty-host) ALLOW_DIRTY=1; shift ;;
     --install-uv) INSTALL_UV=1; shift ;;
     --install-rust) INSTALL_RUST=1; shift ;;
     --list-datasets) LIST=1; shift ;;
     --dry-run) DRY=1; shift ;;
-    -h|--help) sed -n '2,95p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,101p' "$0"; exit 0 ;;
     *) echo "unknown option: $1 (see --help)"; exit 2 ;;
   esac
 done
@@ -182,6 +191,27 @@ die() { printf '\033[31mERROR: %s\033[0m\n' "$*" >&2; exit 1; }
 OS="$(uname -s)"
 NCPU="$( (command -v nproc >/dev/null && nproc) || sysctl -n hw.logicalcpu )"
 if [[ "$OS" == "Darwin" ]]; then RAM_GB=$(( $(sysctl -n hw.memsize) / 1073741824 )); else RAM_GB=$(( $(awk '/MemTotal/ {print $2}' /proc/meminfo) / 1048576 )); fi
+
+# Host checks of a timed pass (bench/paper/preflight.py, standard library only): systemd-oomd, swap, free memory, load average and
+# big foreign processes. $1 = the cap in GB (0 = none), $2 = where to write the JSON record.
+host_preflight() {
+  local pf="" cand args
+  for cand in "$SELF_DIR/../bench/paper/preflight.py" "${SRC:-/nonexistent}/bench/paper/preflight.py"; do
+    [[ -f "$cand" ]] && { pf="$cand"; break; }
+  done
+  [[ -n "$pf" ]] || return 3
+  args=(--memory-cap-gb "$1")
+  [[ -n "${2:-}" ]] && args+=(--json "$2")
+  [[ $ALLOW_DIRTY -eq 1 ]] && args+=(--allow-dirty-host)
+  "${PREFLIGHT_PYTHON:-python3}" "$pf" "${args[@]}"
+}
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ $PREFLIGHT_ONLY -eq 1 ]]; then
+  bold "Host pre-flight (--preflight-only)"
+  PF_CAP="$MEM_CAP"; [[ "$PF_CAP" == "auto" ]] && PF_CAP=$(( RAM_GB * 3 / 4 ))
+  [[ "$PF_CAP" =~ ^[0-9]+$ ]] || die "--memory-cap-gb must be a whole number of GB, auto or 0 (got: $PF_CAP)"
+  host_preflight "$PF_CAP"; exit $?
+fi
 
 # ------------------------------------------------------------------ 1. preflight
 bold "1. Preflight ($OS, $NCPU logical cores, ${RAM_GB} GB RAM)"
@@ -240,6 +270,18 @@ mkdir -p "$OUT"/{env,logs,modules}
 exec > >(tee -a "$OUT/logs/driver.log") 2>&1
 echo "  results: $OUT"
 
+# ------------------------------------------------------------------ 1b. host checks of a timed pass
+PREFLIGHT_RAN=0
+if [[ $DRY -eq 0 && "$OS" == "Linux" ]]; then
+  bold "1b. Host pre-flight (a timed pass needs a quiet host; --allow-dirty-host overrides, --dry-run skips)"
+  if host_preflight "$MEM_CAP" "$OUT/env/preflight.jsonl"; then PREFLIGHT_RAN=1
+  else
+    rc=$?
+    if [[ $rc -eq 3 ]]; then echo "  (bench/paper/preflight.py not found next to this script: checked again after the checkout)"
+    else die "the host is not ready for a timed pass (table above lists the commands that fix it; --allow-dirty-host overrides)"; fi
+  fi
+fi
+
 # ------------------------------------------------------------------ 2. code + environment
 bold "2. CREST source ($REPO @ $REF) and venv"
 SRC="$WORKDIR/CREST"
@@ -252,6 +294,10 @@ git -C "$SRC" checkout -q "$REF"
 git -C "$SRC" pull -q --ff-only origin "$REF" 2>/dev/null || true
 COMMIT="$(git -C "$SRC" rev-parse HEAD)"
 echo "  commit $COMMIT"
+if [[ $DRY -eq 0 && "$OS" == "Linux" && $PREFLIGHT_RAN -eq 0 ]]; then
+  host_preflight "$MEM_CAP" "$OUT/env/preflight.jsonl" || die "the host is not ready for a timed pass (--allow-dirty-host overrides)"
+  PREFLIGHT_RAN=1
+fi
 VENV="$WORKDIR/venv-$(echo "$COMMIT" | cut -c1-10)"
 PY="$VENV/bin/python"
 if [[ $SKIP_BUILD -eq 0 || ! -x "$PY" ]]; then
@@ -381,8 +427,22 @@ if [[ -z "$DATASETS" ]]; then
 fi
 echo "  datasets: $DATASETS"
 [[ $DRY -eq 1 ]] || "$PY" bench/paper/datasets.py --data-dir "$DATA" --datasets $DATASETS 2>&1 | tee "$OUT/logs/datasets.log"
-# every converted file is checked count for count against independent readers; a mismatch stops the run
-[[ $DRY -eq 1 ]] || "$PY" bench/paper/datasets.py --data-dir "$DATA" --datasets $DATASETS --verify --manifest 2>&1 \
+# Every converted file is checked count for count against independent readers; a mismatch stops the run. --skip-verify skips the
+# check; otherwise a dataset that an earlier pass of this results directory verified (same file sha256) is not read back again.
+dataset_verify_args() {
+  VERIFY_ARGS=(--verify --manifest)
+  if [[ $SKIP_VERIFY -eq 1 ]]; then
+    VERIFY_ARGS=(--manifest); VERIFY_MODE="skipped (--skip-verify)"
+  elif [[ -s "$E/verification.json" ]]; then
+    VERIFY_ARGS+=(--skip-verified "$E/verification.json"); VERIFY_MODE="reused where the file sha256 is the verified one"
+  else
+    VERIFY_MODE="run"
+  fi
+}
+VERIFY_ARGS=(); VERIFY_MODE="run"
+dataset_verify_args
+echo "  dataset verification: $VERIFY_MODE"
+[[ $DRY -eq 1 ]] || "$PY" bench/paper/datasets.py --data-dir "$DATA" --datasets $DATASETS "${VERIFY_ARGS[@]}" 2>&1 \
   | tee "$OUT/logs/datasets_verify.log" || die "dataset verification failed (logs/datasets_verify.log)"
 cp "$DATA/checksums.json" "$E/data_checksums.json" 2>/dev/null || true
 for f in verification.json dataset_manifest.json; do cp "$DATA/$f" "$E/$f" 2>/dev/null || true; done
@@ -482,11 +542,14 @@ fi
 for f in summary.md python_env.json R_versions.txt R_versions.json pip_freeze.txt toolchain.txt crest_commit.txt uname.txt os.txt governor.txt \
          turbo.txt lscpu.txt data_checksums.json smt_siblings.txt R_sessionInfo.txt verification.json dataset_manifest.json; do [[ -f "$E/$f" ]] && cp "$E/$f" "$KEEP/environment/"; done
 "$PY" - "$KEEP/meta.json" <<PYEOF
-import json, sys
+import json, os, sys
 json.dump({"stamp": "$STAMP", "host": "$(hostname -s 2>/dev/null || hostname)", "commit": "$COMMIT", "ref": "$REF",
            "repo": "$REPO", "tier": "$TIER", "datasets": "$DATASETS".split(), "repeats": $REPEATS,
            "main_threads": "$MAIN_THREADS".split(), "ooc_threads": "$OOC_THREADS".split(),
            "thread_scan": "$THREADS".split(), "thread_dataset": "$THREAD_DS", "profile": "$PROFILE", "grid_mode": "$GRID_MODE", "memory_cap_gb": $MEM_CAP,
+           "timeout_seconds": $TIMEOUT, "dataset_verification": "$VERIFY_MODE",
+           "allow_dirty_host": $([[ $ALLOW_DIRTY -eq 1 ]] && echo True || echo False),
+           "preflight": [json.loads(x) for x in open("$E/preflight.jsonl") if x.strip()] if os.path.exists("$E/preflight.jsonl") else None,
            "versions": json.load(open("$E/python_env.json")).get("versions"),
            "R_versions": json.load(open("$E/R_versions.json"))}, open(sys.argv[1], "w"), indent=1)
 PYEOF

@@ -993,11 +993,84 @@ def test_thread_settings_of_the_default_variant_set_every_variable_to_p():
 def test_thread_settings_variants_change_only_what_they_name():
     protocol = _need("protocol")
     s = protocol.variant_settings("scanpy", "numba_cap8", 64)
-    assert (s["numba_threads"], s["blas_threads"], s["omp_threads"], s["n_jobs"]) == (8, 64, 64, 64)
+    assert (s["numba_threads"], s["blas_threads"], s["omp_threads"], s["n_jobs"]) == (8, 64, 64, 8)
+    assert s["numba_pool"] == 64 and protocol.settings_env(s)["NUMBA_NUM_THREADS"] == "64"   # the cap is a request, not a smaller pool
     assert protocol.variant_settings("scanpy", "numba_cap8", 4)["numba_threads"] == 4     # a cap never raises
     s = protocol.variant_settings("scanpy", "blas1", 64)
     assert (s["numba_threads"], s["blas_threads"], s["omp_threads"]) == (64, 1, 1)
     assert protocol.settings_env(protocol.variant_settings("scanpy", "workqueue", 8))["NUMBA_THREADING_LAYER"] == "workqueue"
+
+
+class _FakeNumba:
+    """numba's thread-count rules: a pool of ``pool`` threads (NUMBA_NUM_THREADS) and set_num_threads(n) for 1 <= n <= pool."""
+
+    def __init__(self, pool):
+        self.config = types.SimpleNamespace(NUMBA_NUM_THREADS=pool)
+        self.requested = None
+
+    def set_num_threads(self, n):
+        if not 1 <= n <= self.config.NUMBA_NUM_THREADS:
+            raise ValueError(f"The number of threads must be between 1 and {self.config.NUMBA_NUM_THREADS}")
+        self.requested = n
+
+
+@pytest.mark.baseline_fails(ref="rc0", raises=AssertionError, match=r"is missing")
+def test_every_thread_variant_resolves_to_settings_numba_accepts_at_every_thread_count():
+    """numba_cap8 used to set the pool to 8 and then ask for p threads, which fails at p > 8 ('The number of threads must
+    be between 1 and 8'); a cap is a request below the pool."""
+    protocol = _need("protocol")
+    assert len({len(v) for v in protocol.VARIANTS.values()}) == 1, "both tools get the same number of variants"
+    for tool in ("crest", "crest-ooc", "scanpy", "scanpy-lean"):
+        for variant in protocol.VARIANTS[protocol.base_tool(tool)]:
+            for p in range(1, 65):
+                s = protocol.variant_settings(tool, variant, p)
+                env = protocol.settings_env(s)
+                pool = int(env["NUMBA_NUM_THREADS"])
+                where = f"{tool} {variant} p={p}: {s}"
+                assert pool >= s["numba_threads"] >= 1 and pool >= s["n_jobs"] >= 1, where
+                assert all(int(env[v]) >= 1 for v in env if v.endswith("THREADS") or v.endswith("MAXIMUM_THREADS")), where
+                fake = _FakeNumba(pool)                      # what pynndescent does with scanpy's n_jobs, and what the run requests
+                fake.set_num_threads(s["n_jobs"])
+                fake.set_num_threads(s["numba_threads"])
+    for p in (1, 2, 4, 8, 16, 32, 64):
+        s = protocol.variant_settings("scanpy", "numba_cap8", p)
+        assert (s["numba_pool"], s["numba_threads"], s["n_jobs"]) == (p, min(p, 8), min(p, 8)), p
+        assert protocol.variant_settings("scanpy", "default", p)["numba_threads"] == p     # the default is not capped
+    legacy = {"threads": 16, "numba_threads": 8, "n_jobs": 16, "rayon_threads": 16, "omp_threads": 16, "blas_threads": 16,
+              "numba_layer": None}                             # a plan.json written before the pool was recorded
+    assert protocol.settings_env(legacy)["NUMBA_NUM_THREADS"] == "8"
+
+
+@pytest.mark.baseline_fails(ref="rc0", raises=AttributeError, match=r"apply_numba_threads")
+def test_a_scanpy_run_requests_its_numba_threads_within_the_pool(run_one, monkeypatch):
+    fake = _FakeNumba(64)
+    monkeypatch.setitem(sys.modules, "numba", fake)
+    assert run_one.apply_numba_threads(8) == 8 and fake.requested == 8
+    assert run_one.apply_numba_threads(0) is None and fake.requested == 8        # not asked: left alone
+    assert run_one.apply_numba_threads(100) == 64 and fake.requested == 64       # never above the pool
+    pool8 = _FakeNumba(8)                                                         # the combination that used to fail
+    with pytest.raises(ValueError, match="between 1 and 8"):
+        pool8.set_num_threads(16)
+
+
+@pytest.mark.baseline_fails(ref="rc0", raises=AttributeError, match=r"scope_command")
+def test_the_driver_gives_a_capped_scanpy_run_the_full_pool_and_the_capped_request(run_all, monkeypatch, tmp_path):
+    run_all.scope_command                                       # a build without the per-run scope has no numba request either
+    seen = {}
+
+    class Spy(_FakePopen):
+        def __init__(self, cmd, **kw):
+            super().__init__(cmd, **kw)
+            seen["cmd"], seen["env"] = cmd, kw["env"]
+
+    _FakePopen.returncode = 0
+    monkeypatch.setattr(run_all.subprocess, "Popen", Spy)
+    protocol = _need("protocol")
+    job = dict(_oom_job(), threads=64, variant="numba_cap8", settings=protocol.variant_settings("scanpy", "numba_cap8", 64))
+    run_all.run(job, _oom_args(tmp_path, 0), tmp_path / "logs", tmp_path / "raw")
+    cmd = seen["cmd"]
+    assert seen["env"]["NUMBA_NUM_THREADS"] == "64" and seen["env"]["OPENBLAS_NUM_THREADS"] == "64"
+    assert cmd[cmd.index("--numba-threads") + 1] == "8" and cmd[cmd.index("--n-jobs") + 1] == "8"
     s = protocol.variant_settings("crest", "rayon_half", 64)
     assert s["rayon_threads"] == 32 and protocol.variant_settings("crest", "rayon_half", 1)["rayon_threads"] == 1
     assert protocol.variant_settings("crest", "rayon_cap8", 64)["rayon_threads"] == 8
@@ -2261,6 +2334,7 @@ def test_scope_command_limits_memory_without_swap_and_keeps_the_cpu_weight(run_a
 class _FakePopen:
     """Stands in for the run process: records the command and returns a chosen status."""
     calls: list = []
+    timeouts: list = []
     returncode = 0
 
     def __init__(self, cmd, **kw):
@@ -2268,6 +2342,8 @@ class _FakePopen:
         self.pid = 4242
 
     def wait(self, timeout=None):
+        if timeout is not None:
+            type(self).timeouts.append(timeout)
         if type(self).returncode == "timeout" and timeout is not None:
             raise subprocess.TimeoutExpired("run", timeout)
         return type(self).returncode
@@ -2517,3 +2593,542 @@ def test_scope_report_finds_the_cgroup_of_its_own_process(tmp_path):
     proc.write_text("0::/gone.scope\n")
     assert mod.own_cgroup(str(proc), root) is None
     assert mod.own_cgroup(str(tmp_path / "no-such-file"), root) is None
+
+
+# --------------------------------------------------------------------------- per-run timeout
+@pytest.mark.baseline_fails(ref="rc0", raises=AssertionError, match=r"is missing")
+def test_the_timeout_is_two_and_a_half_times_the_expected_time_with_a_floor_of_two_hours():
+    protocol = _need("protocol")
+    assert protocol.TIMEOUT_FLOOR_S == 7200 and protocol.TIMEOUT_FACTOR == 2.5
+    short = protocol.run_timeout("crest", "pbmc3k", "core", 1)
+    assert short["seconds"] == 7200 and short["basis"] == "shake-down measurements"       # the floor spares short runs
+    big = protocol.run_timeout("crest", "parse_pbmc", "core", 1)                           # the run that hit the old fixed limit
+    assert big["seconds"] == int(np.ceil(2.5 * big["expected_seconds"])) and big["seconds"] > 7200
+    assert protocol.run_timeout("crest", "parse_pbmc", "core", 64)["seconds"] == 7200      # 1,395 s expected: the floor
+    assert protocol.run_timeout("scanpy-lean", "covid_stephenson", "core", 1)["seconds"] == \
+        protocol.run_timeout("scanpy", "covid_stephenson", "core", 1)["seconds"] > 7200    # lean is the scanpy line
+    # a dataset that was not measured takes the planner's estimate, and with none the floor
+    novel = protocol.run_timeout("crest", "a_new_dataset", "core", 8, fallback_seconds=10_000)
+    assert novel["seconds"] == 25_000 and novel["basis"] == "planner cost model"
+    bare = protocol.run_timeout("crest", "a_new_dataset", "core", 8)
+    assert bare["seconds"] == 7200 and bare["basis"] == "floor" and bare["expected_seconds"] is None
+    assert protocol.run_timeout("crest", "parse_pbmc", "core", 1, factor=1.0, floor=100)["seconds"] == big["expected_seconds"]
+
+
+@pytest.mark.baseline_fails(ref="rc0", raises=AssertionError, match=r"is missing")
+def test_expected_times_follow_the_shakedown_table_and_grow_with_fewer_threads_and_more_cells():
+    protocol = _need("protocol")
+    table = protocol.EXPECTED_SECONDS
+    datasets_ = {"pbmc3k", "pbmc10k", "pbmc68k", "kang", "covid_stephenson", "neurons_1m", "neurons_1m_sub25k", "neurons_1m_sub50k",
+                 "neurons_1m_sub100k", "neurons_1m_sub200k", "neurons_1m_sub500k", "parse_pbmc", "parse_pbmc_1m",
+                 "parse_pbmc_sub250k", "parse_pbmc_sub500k"}
+    for tool in ("crest", "crest-ooc", "scanpy"):    # scanpy never ran the 9.7M-cell atlas (above its cell cap)
+        assert {d for (t_, d) in table if t_ == tool} == datasets_ - ({"parse_pbmc"} if tool == "scanpy" else set()), tool
+    for (tool, ds), prof in table.items():
+        for profile, pts in prof.items():
+            for p, sec in pts.items():       # every measured point is expected exactly, and its timeout covers it 2.5 times over
+                assert protocol.expected_seconds(tool, ds, profile, p) == pytest.approx(sec)
+                assert protocol.run_timeout(tool, ds, profile, p)["seconds"] >= 2.5 * sec
+    # between two measured thread counts the value is on the log-log chord, and never below the faster end
+    lo, hi = table[("crest", "pbmc68k")]["core"][8], table[("crest", "pbmc68k")]["core"][32]
+    assert hi <= protocol.expected_seconds("crest", "pbmc68k", "core", 16) <= lo
+    assert protocol.expected_seconds("crest", "pbmc68k", "core", 128) == table[("crest", "pbmc68k")]["core"][64]   # beyond: the last point
+    # a full-profile run that was not measured is three times the core run
+    assert ("crest", "covid_stephenson") in table and "full" not in table[("crest", "covid_stephenson")]
+    assert protocol.expected_seconds("crest", "covid_stephenson", "full", 64) == pytest.approx(
+        protocol.FULL_OVER_CORE * protocol.expected_seconds("crest", "covid_stephenson", "core", 64))
+    assert protocol.expected_seconds("crest", "no_such_dataset", "core", 8) is None
+    # the points that were not measured are named, and each is an upper bound on a measured neighbour's scaling
+    assert ("crest", "parse_pbmc", "core", 1) in protocol.EXTRAPOLATED
+    assert table[("crest", "parse_pbmc")]["core"][1] > 7200 > table[("crest", "parse_pbmc")]["core"][64]
+
+
+@pytest.mark.baseline_fails(ref="rc0", raises=AttributeError, match=r"run_limit")
+def test_a_run_gets_its_scaled_timeout_and_records_it_and_timeout_overrides_it(run_all, monkeypatch, tmp_path):
+    limit = run_all.run_limit
+    protocol = _need("protocol")
+    monkeypatch.setattr(run_all.subprocess, "Popen", _FakePopen)
+    monkeypatch.setattr(run_all.os, "killpg", lambda pid, sig: None)
+    _FakePopen.calls, _FakePopen.timeouts, _FakePopen.returncode = [], [], 0
+    big = dict(_oom_job(), dataset="parse_pbmc", tool="crest", threads=1,
+               settings=protocol.variant_settings("crest", "default", 1), variant="default")
+    a = _oom_args(tmp_path, 0)
+    a.timeout = 0
+    assert limit(big, a)["seconds"] == protocol.run_timeout("crest", "parse_pbmc", "core", 1)["seconds"] > 7200
+    assert limit(big, a)["basis"] == "shake-down measurements"
+    (tmp_path / "raw" / "crest__parse_pbmc__core__t1__r0.json").write_text(json.dumps({"status": "ok"}))
+    run_all.run(big, a, tmp_path / "logs", tmp_path / "raw", force=True)
+    assert _FakePopen.timeouts == [limit(big, a)["seconds"]]
+    att = [json.loads(x) for x in (tmp_path / "attempts.jsonl").read_text().splitlines()][-1]
+    assert att["status"] == "ok" and att["timeout_seconds"] == _FakePopen.timeouts[0] and att["timeout_basis"] == "shake-down measurements"
+    # a timed-out run records the limit it hit, in its JSON as well
+    _FakePopen.returncode = "timeout"
+    status = run_all.run(big, a, tmp_path / "logs", tmp_path / "raw", force=True)
+    rec = json.loads((tmp_path / "raw" / "crest__parse_pbmc__core__t1__r0.json").read_text())
+    assert status == "failed: timeout" and rec["timeout_seconds"] == _FakePopen.timeouts[0] and rec["status"] == "failed"
+    # --timeout is the same for every run
+    a.timeout = 123
+    assert limit(big, a) == {"seconds": 123, "basis": "--timeout", "expected_seconds": None}
+    _FakePopen.returncode = 0
+    run_all.run(big, a, tmp_path / "logs", tmp_path / "raw", force=True)
+    assert _FakePopen.timeouts[-1] == 123
+    assert run_all.build_parser().parse_args(["--data-dir", "d", "--out", "o", "--datasets", "x"]).timeout == 0   # auto by default
+
+
+@pytest.mark.baseline_fails(ref="rc0", raises=AssertionError, match=r"TIMEOUT")
+def test_driver_leaves_the_timeout_to_the_planner_unless_given():
+    assert "TIMEOUT=0\n" in SCRIPT and "TIMEOUT=7200" not in SCRIPT, "TIMEOUT: the driver still fixes the timeout at 7200 s"
+    assert "--timeout SEC" in _driver("--help").stdout and "2.5 x" in _driver("--help").stdout
+
+
+# --------------------------------------------------------------------------- dataset verification is not repeated
+def _verified_record(name, h5, sha=None, ok=True, parent=None):
+    rec = {"dataset": name, "h5": h5.name, "checks": [], "ok": ok, "verified_utc": "2026-11-29T10:00:00Z"}
+    if sha is not False:
+        rec["h5_sha256"] = sha or __import__("hashlib").sha256(h5.read_bytes()).hexdigest()
+    if parent is not None:
+        rec["parent_sha256"] = __import__("hashlib").sha256(parent.read_bytes()).hexdigest()
+    return rec
+
+
+@pytest.mark.baseline_fails(ref="rc0", raises=AssertionError, match=r"is missing")
+def test_a_verification_record_is_valid_only_for_the_file_it_was_made_on(datasets, tmp_path):
+    still_valid = _has(datasets, "verification_still_valid")
+    h5 = tmp_path / "pbmc3k.h5"
+    h5.write_bytes(b"converted file")
+    ok, why = still_valid(_verified_record("pbmc3k", h5), "pbmc3k", tmp_path)
+    assert ok and "same sha256" in why
+    assert not still_valid(_verified_record("pbmc3k", h5, ok=False), "pbmc3k", tmp_path)[0]       # a failed check is not reused
+    assert not still_valid(_verified_record("pbmc3k", h5, sha=False), "pbmc3k", tmp_path)[0]      # an old record without a hash
+    assert not still_valid(None, "pbmc3k", tmp_path)[0]
+    rec = _verified_record("pbmc3k", h5)
+    h5.write_bytes(b"converted file, changed")
+    ok, why = still_valid(rec, "pbmc3k", tmp_path)
+    assert not ok and "changed" in why
+    # a subsample is also tied to the parent file it was drawn from
+    parent, sub = tmp_path / "neurons_1m.h5", tmp_path / "neurons_1m_sub25k.h5"
+    parent.write_bytes(b"parent")
+    sub.write_bytes(b"subsample")
+    rec = _verified_record("neurons_1m_sub25k", sub, parent=parent)
+    assert still_valid(rec, "neurons_1m_sub25k", tmp_path)[0]
+    parent.write_bytes(b"another parent")
+    assert not still_valid(rec, "neurons_1m_sub25k", tmp_path)[0]
+
+
+@pytest.mark.baseline_fails(ref="rc0", raises=AssertionError, match=r"is missing")
+def test_verify_with_skip_verified_reads_back_only_the_datasets_that_changed(datasets, tmp_path, monkeypatch, capsys):
+    _has(datasets, "verification_still_valid")
+    for name in ("pbmc3k", "pbmc10k"):
+        (tmp_path / f"{name}.h5").write_bytes(name.encode())
+    earlier = tmp_path / "earlier.json"
+    earlier.write_text(json.dumps([_verified_record("pbmc3k", tmp_path / "pbmc3k.h5"),
+                                   _verified_record("pbmc10k", tmp_path / "pbmc10k.h5")]))
+    (tmp_path / "pbmc10k.h5").write_bytes(b"pbmc10k, rewritten")                  # one file changed since
+    called = []
+
+    def fake_verify(name, data_dir, reader_max_nnz=None):
+        called.append(name)
+        return _verified_record(name, tmp_path / f"{name}.h5")
+
+    monkeypatch.setattr(datasets, "verify_dataset", fake_verify)
+    monkeypatch.setattr(sys, "argv", ["datasets.py", "--data-dir", str(tmp_path), "--datasets", "pbmc3k", "pbmc10k", "--verify",
+                                      "--skip-verified", str(earlier)])
+    datasets.main()
+    assert called == ["pbmc10k"], "only the changed file is verified again"
+    out = capsys.readouterr().out
+    assert "pbmc3k: skipped, verified earlier" in out and "verifying pbmc10k again" in out
+    merged = {r["dataset"]: r for r in json.loads((tmp_path / "verification.json").read_text())}
+    assert set(merged) == {"pbmc3k", "pbmc10k"} and all(r["ok"] for r in merged.values()), "the record keeps every dataset"
+    called.clear()                                                                  # without --skip-verified: everything again
+    monkeypatch.setattr(sys, "argv", ["datasets.py", "--data-dir", str(tmp_path), "--datasets", "pbmc3k", "pbmc10k", "--verify"])
+    datasets.main()
+    assert called == ["pbmc3k", "pbmc10k"]
+
+
+def _verify_args(tmp_path, skip, existing):
+    block = _shell_block(r"dataset_verify_args\(\) \{", r"\n\}\n")
+    if existing:
+        (tmp_path / "verification.json").write_text("[]")
+    return _bash(f'E="{tmp_path}"; SKIP_VERIFY={skip}\n{block}\nVERIFY_ARGS=(); VERIFY_MODE=run; dataset_verify_args\n'
+                 'echo "${VERIFY_ARGS[*]}|$VERIFY_MODE"').stdout.strip()
+
+
+@pytest.mark.baseline_fails(ref="rc0", raises=AssertionError, match=r"dataset_verify_args")
+def test_driver_skips_verification_on_request_and_when_the_results_directory_already_holds_it(tmp_path):
+    assert "dataset_verify_args" in SCRIPT, "the driver has no --skip-verify handling (dataset_verify_args)"
+    assert _verify_args(tmp_path, 0, False) == "--verify --manifest|run"
+    assert _verify_args(tmp_path, 0, True).startswith(f"--verify --manifest --skip-verified {tmp_path}/verification.json|reused")
+    assert _verify_args(tmp_path, 1, True) == "--manifest|skipped (--skip-verify)"
+    assert "--skip-verify" in _driver("--help").stdout
+    assert '"dataset_verification": "$VERIFY_MODE"' in SCRIPT, "the verification mode is not recorded in meta.json"
+    assert SCRIPT.count('"${VERIFY_ARGS[@]}"') == 1 and "--verify --manifest 2>&1" not in SCRIPT
+
+
+# --------------------------------------------------------------------------- pseudobulk DE design
+def _pb_rows(pairs, strata=("T1", "T2"), n=40):
+    """rows (stratum, donor, level, cells) for (donor, level) samples in every stratum."""
+    return [(s, d, lv, n) for s in strata for d, lv in pairs]
+
+
+@pytest.mark.baseline_fails(ref="rc0", raises=AssertionError, match=r"is missing")
+def test_pseudobulk_design_is_chosen_from_the_donors_that_contribute_to_both_levels():
+    protocol = _need("protocol")
+    levels = ("Covid", "Healthy")
+    unpaired = _pb_rows([(f"d{i}", levels[i % 2]) for i in range(10)])                     # one sample per donor, one group each
+    plan = protocol.pseudobulk_plan(unpaired, ["donor_id"], "Status", levels)
+    assert plan["paired"] is False and plan["design"] == "~ Status" and plan["n_tested"] == 2 and plan["n_donors_both"] == 0
+    paired = _pb_rows([(f"d{i}", lv) for i in range(6) for lv in levels])
+    plan = protocol.pseudobulk_plan(paired, ["donor_id"], "Status", levels)
+    assert plan["paired"] is True and plan["design"] == "~ donor_id + Status" and plan["n_tested"] == 2 and plan["n_donors_both"] == 6
+    assert plan["strata"]["T1"] == {"n_samples": 12, "n_donors": 6, "df": 5, "tested": True, "reason": None}
+    assert plan["n_strata"] == plan["n_tested"] + plan["n_skipped"]
+
+
+@pytest.mark.baseline_fails(ref="rc0", raises=AssertionError, match=r"is missing")
+def test_a_stratum_without_enough_samples_is_skipped_with_its_reason_never_an_error():
+    protocol = _need("protocol")
+    levels = ("stim", "ctrl")
+    rows = (_pb_rows([(f"d{i}", lv) for i in range(6) for lv in levels], strata=("big",))
+            + _pb_rows([(f"d{i}", lv) for i in range(2) for lv in levels], strata=("two_pairs",))      # 4 samples, 3 coefficients
+            + [("one_level", f"d{i}", "stim", 40) for i in range(6)] + [("one_level", "d0", "ctrl", 3)]   # ctrl: 3 cells < min_cells
+            + [("thin", f"d{i}", lv, 5) for i in range(6) for lv in levels])                               # every sample too small
+    plan = protocol.pseudobulk_plan(rows, ["ind"], "stim", levels, min_cells=10)
+    assert plan["design"] == "~ ind + stim" and plan["n_tested"] == 1 and plan["n_strata"] == 3 and plan["n_skipped"] == 2
+    assert "thin" not in plan["strata"]                                                    # no sample at all: not a stratum
+    assert "residual degrees of freedom" in plan["strata"]["two_pairs"]["reason"] and plan["strata"]["two_pairs"]["df"] == 1
+    assert "ctrl" in plan["strata"]["one_level"]["reason"]
+    # exactly two residual degrees of freedom is enough, one is not
+    three = protocol.pseudobulk_plan(_pb_rows([(f"d{i}", lv) for i in range(3) for lv in levels], strata=("A",)), ["ind"], "stim", levels)
+    assert three["strata"]["A"]["df"] == 2 and three["strata"]["A"]["tested"]
+    # nothing testable: no design, and still no error
+    none = protocol.pseudobulk_plan(rows[:0], ["ind"], "stim", levels)
+    assert none["design"] is None and none["n_strata"] == 0 and none["n_tested"] == 0
+
+
+class _FakeBF:
+    """A BioFrame with an obs table, a uns dict and filter_cells(expression)."""
+
+    def __init__(self, obs):
+        self.obs, self.uns = obs, {}
+
+    def filter_cells(self, expr):
+        return _FakeBF(self.obs.filter(expr))
+
+
+def _fake_crest(monkeypatch, seen, fail_with=None, skip=()):
+    class NotEstimableError(ValueError):
+        pass
+
+    def pseudobulk_de(bf, sample_key, design="~ condition", contrast=None, *, groupby=None, min_cells=10, alpha=0.1,
+                      key_added="pseudobulk_de", **kw):
+        seen.append({"sample_key": list(sample_key), "design": design, "contrast": contrast, "strata": sorted(bf.obs[groupby].unique())})
+        if fail_with:
+            raise NotEstimableError(fail_with)
+        groups = [g for g in bf.obs[groupby].unique() if g not in skip]
+        bf.uns[key_added] = {"skipped": {g: "skipped inside the test" for g in skip}}
+        return pl.DataFrame({"group": groups, "padj": [0.01] * len(groups)})
+
+    mod = types.ModuleType("crest")
+    mod.tl = types.SimpleNamespace(pseudobulk_de=pseudobulk_de)
+    monkeypatch.setitem(sys.modules, "crest", mod)
+
+
+def _pb_obs(rows):
+    return pl.DataFrame(rows, schema=["cell_type", "donor_id", "Status"], orient="row")
+
+
+@pytest.mark.baseline_fails(ref="rc0", raises=AssertionError, match=r"pseudobulk_step is missing")
+def test_the_pseudobulk_step_tests_the_unpaired_covid_design_as_condition_only_and_reports_the_strata(run_one, monkeypatch):
+    step = _has(run_one, "pseudobulk_step")
+    seen = []
+    _fake_crest(monkeypatch, seen)
+    rows = [(ct, f"d{i}", "Covid" if i < 6 else "Healthy") for ct in ("B", "T", "NK") for i in range(12) for _ in range(30)]
+    rows += [("DC", f"d{i}", "Covid") for i in range(6) for _ in range(30)]                  # no Healthy sample: skipped
+    rows += [("LPS", "d99", "LPS") for _ in range(50)]                                        # outside the contrast
+    info = step(_FakeBF(_pb_obs(rows)), ["donor_id"], "Status", ("Status", "Covid", "Healthy"), "cell_type")
+    assert [s["design"] for s in seen] == ["~ Status"]                                               # never "~ donor_id + Status"
+    assert seen[0]["sample_key"] == ["donor_id", "Status"]       # the condition is in the sample key: the design variable is always a column
+    assert seen[0]["strata"] == ["B", "NK", "T"]                                              # only the testable strata are passed on
+    assert (info["design"], info["paired"], info["n_strata"], info["n_tested"], info["n_skipped"]) == ("~ Status", False, 4, 3, 1)
+    assert "Healthy" in info["skipped"]["DC"] and info["status"] == "tested"
+
+
+@pytest.mark.baseline_fails(ref="rc0", raises=AssertionError, match=r"pseudobulk_step is missing")
+def test_the_pseudobulk_step_blocks_on_the_donor_when_donors_are_paired_and_survives_a_stratum_that_fails(run_one, monkeypatch):
+    step = _has(run_one, "pseudobulk_step")
+    seen = []
+    _fake_crest(monkeypatch, seen, skip=("NK",))
+    rows = [(ct, f"d{i}", lv) for ct in ("B", "T", "NK") for i in range(5) for lv in ("stim", "ctrl") for _ in range(25)]
+    info = step(_FakeBF(pl.DataFrame(rows, schema=["cell_type", "donor_id", "stim"], orient="row")), ["donor_id", "stim"], "stim",
+                ("stim", "stim", "ctrl"), "cell_type")
+    assert seen[0]["design"] == "~ donor_id + stim" and seen[0]["sample_key"] == ["donor_id", "stim"]
+    assert info["paired"] is True and info["n_strata"] == 3 and info["n_tested"] == 2
+    assert info["skipped"] == {"NK": "skipped inside the test"} and info["n_skipped"] == 1     # a stratum that fails inside is recorded
+    # paired data with a sample key that lacks the condition still separates the conditions
+    seen.clear()
+    step(_FakeBF(pl.DataFrame(rows, schema=["cell_type", "donor_id", "stim"], orient="row")), ["donor_id"], "stim",
+         ("stim", "stim", "ctrl"), "cell_type")
+    assert seen[0]["sample_key"] == ["donor_id", "stim"]
+
+
+@pytest.mark.baseline_fails(ref="rc0", raises=AssertionError, match=r"pseudobulk_step is missing")
+def test_the_pseudobulk_step_never_raises_when_no_stratum_can_be_tested(run_one, monkeypatch):
+    step = _has(run_one, "pseudobulk_step")
+    seen = []
+    _fake_crest(monkeypatch, seen, fail_with="pseudobulk_de: no group could be tested")
+    rows = [(ct, f"d{i}", lv) for ct in ("B", "T") for i in range(5) for lv in ("stim", "ctrl") for _ in range(25)]
+    info = step(_FakeBF(pl.DataFrame(rows, schema=["cell_type", "donor_id", "stim"], orient="row")), ["donor_id", "stim"], "stim",
+                ("stim", "stim", "ctrl"), "cell_type")
+    assert info["n_tested"] == 0 and info["status"].startswith("not estimable") and info["n_skipped"] == 2
+    # nothing to test at all (too few cells everywhere): pseudobulk_de is not called
+    seen.clear()
+    thin = [(ct, f"d{i}", lv) for ct in ("B",) for i in range(5) for lv in ("stim", "ctrl") for _ in range(3)]
+    info = step(_FakeBF(pl.DataFrame(thin, schema=["cell_type", "donor_id", "stim"], orient="row")), ["donor_id", "stim"], "stim",
+                ("stim", "stim", "ctrl"), "cell_type")
+    assert seen == [] and info["n_strata"] == 0 and info["n_tested"] == 0 and info["status"].startswith("not estimable")
+    # a mistake in the call is still an error (the step swallows only "not estimable")
+    _fake_crest(monkeypatch, seen)
+
+    def broken(*a, **k):
+        raise ValueError("a design variable that is not a column")
+    sys.modules["crest"].tl.pseudobulk_de = broken
+    with pytest.raises(ValueError, match="not a column"):
+        step(_FakeBF(pl.DataFrame(rows, schema=["cell_type", "donor_id", "stim"], orient="row")), ["donor_id", "stim"], "stim",
+             ("stim", "stim", "ctrl"), "cell_type")
+
+
+# --------------------------------------------------------------------------- host pre-flight
+def _fake_proc(tmp_path, mem_available=110, swap_used=0.0, load=0.2, procs=(), ppid=None):
+    """A /proc directory: meminfo (GB), loadavg and processes [(pid, name, rss_gb, uid)] with the process chain 1 <- 10 <- 20."""
+    root = tmp_path / "proc"
+    root.mkdir(parents=True, exist_ok=True)
+    gb_kb = 1024 * 1024
+    (root / "meminfo").write_text(
+        f"MemTotal: {123 * gb_kb} kB\nMemAvailable: {int(mem_available * gb_kb)} kB\nSwapTotal: {8 * gb_kb} kB\n"
+        f"SwapFree: {int((8 - swap_used) * gb_kb)} kB\n")
+    (root / "loadavg").write_text(f"{load} 0.50 0.40 1/900 4242\n")
+    for pid, name, rss, uid in procs:
+        d = root / str(pid)
+        d.mkdir(exist_ok=True)
+        (d / "status").write_text(f"Name:\t{name}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nVmRSS:\t{int(rss * gb_kb)} kB\n")
+        (d / "cmdline").write_bytes(f"/usr/bin/{name}\0--flag\0".encode())
+        parent = (ppid or {20: 10, 10: 1}).get(pid, 1)
+        (d / "stat").write_text(f"{pid} ({name} x) S {parent} {pid} {pid} 0 -1 4194304 1 0 0 0\n")
+    return root
+
+
+def _fake_systemctl(service="inactive", socket="inactive", pressure="kill", reachable=True):
+    def run(args):
+        if not reachable:
+            return None, ""
+        if args[0] == "is-active":
+            state = service if args[1].endswith(".service") else socket
+            return (0 if state == "active" else 3), state + "\n"
+        return 0, f"ManagedOOMMemoryPressure={pressure}\n"
+    return run
+
+
+def _checks(preflight, facts_kw, cap=92, **proc_kw):
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        facts = preflight.gather(_fake_proc(Path(d), **proc_kw), _fake_systemctl(**facts_kw), uid=1000, pid=20)
+    return facts, {c["name"]: c for c in preflight.evaluate(facts, cap)}
+
+
+@pytest.mark.baseline_fails(ref="rc0", raises=AssertionError, match=r"preflight\.py is missing")
+def test_a_quiet_host_passes_every_preflight_check():
+    preflight = _need("preflight")
+    procs = [(20, "python3", 0.05, 1000), (10, "bash", 0.01, 1000), (1, "systemd", 0.02, 0), (500, "dockerd", 0.2, 0), (600, "rsession", 0.4, 1000)]
+    facts, checks = _checks(preflight, {}, procs=procs)
+    assert set(checks) == {"systemd-oomd", "swap in use", "MemAvailable", "load average (1 min)", "big foreign processes"}
+    assert all(c["ok"] is True and c["fix"] == [] for c in checks.values()), checks
+    assert facts["own_pids"] == [1, 10, 20], "the process, the shell and the driver that started it are not foreign"
+    assert [r["name"] for r in preflight.consumers(facts)] == ["rsession", "dockerd"]    # the five biggest foreign ones, biggest first
+
+
+@pytest.mark.baseline_fails(ref="rc0", raises=AssertionError, match=r"preflight\.py is missing")
+def test_each_preflight_check_fails_with_the_commands_that_fix_it():
+    preflight = _need("preflight")
+    procs = [(20, "python3", 0.05, 1000), (10, "bash", 0.01, 1000), (700, "rsession", 14.0, 1000), (701, "gnome-shell", 3.5, 1000),
+             (702, "immich-api", 0.4, 0)]
+    _, c = _checks(preflight, {"service": "active", "socket": "active", "pressure": "kill"}, mem_available=60, swap_used=6.2, load=3.4,
+                   procs=procs)
+    assert [k for k, v in c.items() if v["ok"] is False] == list(c), "every check fails on this host"
+    assert any("systemctl mask --runtime systemd-oomd.socket systemd-oomd.service" in x for x in c["systemd-oomd"]["fix"])
+    assert any("systemctl stop systemd-oomd.socket systemd-oomd.service" in x for x in c["systemd-oomd"]["fix"])
+    assert "6.2 GB" in c["swap in use"]["value"] and any("swapoff -a" in x for x in c["swap in use"]["fix"])
+    assert ">= 102 GB" in c["MemAvailable"]["need"] and "60.0 GB" in c["MemAvailable"]["value"]       # the cap 92 GB + 10 GB
+    assert "3.40" in c["load average (1 min)"]["value"]
+    big = c["big foreign processes"]
+    assert "rsession (pid 700) 14.0 GB" in big["value"] and "gnome-shell (pid 701) 3.5 GB" in big["value"] and "immich" not in big["value"]
+    assert any("rsession (pid 700" in x and "R session" in x for x in big["fix"])
+    assert any("gnome-shell (pid 701" in x and "log out" in x and "kill" not in x.split("(do not kill")[0] for x in big["fix"])
+    assert not any("immich" in x for x in big["fix"])
+    # the boundaries: swap of 1 GB, 2 GB of RSS, a load of 1.0 and exactly cap + 10 GB available are each on the failing side
+    # (strictly below the limit for swap, load and RSS; at least the headroom for memory)
+    _, edge = _checks(preflight, {}, mem_available=102.0, swap_used=0.99, load=0.99, procs=[(20, "p", 0.0, 1), (800, "big", 1.99, 1)])
+    assert all(v["ok"] for v in edge.values()), edge
+    _, edge = _checks(preflight, {}, mem_available=101.9, swap_used=1.0, load=1.0, procs=[(20, "p", 0.0, 1), (800, "big", 2.01, 1)])
+    assert [k for k, v in edge.items() if v["ok"] is False] == ["swap in use", "MemAvailable", "load average (1 min)", "big foreign processes"]
+
+
+@pytest.mark.baseline_fails(ref="rc0", raises=AssertionError, match=r"preflight\.py is missing")
+def test_systemd_oomd_counts_as_off_when_stopped_or_when_the_user_slice_does_not_kill():
+    preflight = _need("preflight")
+    procs = [(20, "python3", 0.0, 1000)]
+    assert _checks(preflight, {"service": "inactive", "socket": "inactive", "pressure": "kill"}, procs=procs)[1]["systemd-oomd"]["ok"]
+    assert not _checks(preflight, {"service": "inactive", "socket": "active"}, procs=procs)[1]["systemd-oomd"]["ok"]   # socket restarts it
+    assert not _checks(preflight, {"service": "active", "socket": "inactive"}, procs=procs)[1]["systemd-oomd"]["ok"]
+    assert _checks(preflight, {"service": "active", "socket": "active", "pressure": "auto"}, procs=procs)[1]["systemd-oomd"]["ok"]
+    assert _checks(preflight, {"reachable": False}, procs=procs)[1]["systemd-oomd"]["ok"] is None        # no systemd: not checked, not failed
+    facts = preflight.gather(Path("/nonexistent/proc"), _fake_systemctl(), uid=1000, pid=20)           # no /proc at all
+    assert facts["has_proc"] is False
+    assert all(c["ok"] in (True, None) for c in preflight.evaluate(facts, 92))
+
+
+@pytest.mark.baseline_fails(ref="rc0", raises=AssertionError, match=r"preflight\.py is missing")
+def test_preflight_run_prints_the_table_records_the_override_and_sets_the_exit_status(tmp_path, capsys):
+    preflight = _need("preflight")
+    dirty = _fake_proc(tmp_path, mem_available=60, swap_used=6.2, load=3.4,
+                       procs=[(20, "python3", 0.05, 1000), (10, "bash", 0.0, 1000), (700, "rsession", 14.0, 1000)])
+    jsonl = tmp_path / "env" / "preflight.jsonl"
+    ctl = _fake_systemctl(service="active", socket="active")
+    assert preflight.run(92, False, dirty, ctl, jsonl) == 1
+    text = capsys.readouterr().out
+    assert "NOT READY" in text and "rsession" in text and "14.00" in text and "To fix 'swap in use':" in text
+    assert "sudo swapoff -a && sudo swapon -a" in text and "--allow-dirty-host" in text
+    assert preflight.run(92, True, dirty, ctl, jsonl) == 0
+    assert "DIRTY HOST ALLOWED" in capsys.readouterr().out
+    records = [json.loads(x) for x in jsonl.read_text().splitlines()]
+    assert len(records) == 2, "every start of a pass adds its record"
+    assert (records[0]["clean"], records[0]["dirty_host_allowed"]) == (False, False)
+    assert (records[1]["clean"], records[1]["dirty_host_allowed"], records[1]["allow_dirty_host"]) == (False, True, True)
+    assert "rsession" in [r["name"] for r in records[1]["consumers"]] and "swap in use" in records[1]["failed"]
+    clean = _fake_proc(tmp_path / "clean", procs=[(20, "python3", 0.1, 1000)])
+    assert preflight.run(92, False, clean, _fake_systemctl(), None) == 0 and "READY" in capsys.readouterr().out
+
+
+def _driver_env(tmp_path, proc, service="inactive", socket="inactive"):
+    stub = tmp_path / "systemctl_stub"
+    stub.write_text('#!/usr/bin/env bash\ncase "$1" in\n  is-active) if [[ "$2" == *.service ]]; then echo "%s"; else echo "%s"; fi; exit 3 ;;\n'
+                    '  show) echo "ManagedOOMMemoryPressure=kill" ;;\nesac\n' % (service, socket))
+    stub.chmod(0o755)
+    return {**os.environ, "CREST_PREFLIGHT_PROC": str(proc), "CREST_PREFLIGHT_SYSTEMCTL": str(stub)}
+
+
+@pytest.mark.baseline_fails(ref="rc0", raises=AssertionError, match=r"preflight-only")
+def test_driver_preflight_only_prints_the_table_and_refuses_a_dirty_host_unless_allowed(tmp_path):
+    assert "--preflight-only" in SCRIPT, "the driver has no --preflight-only"
+    proc = _fake_proc(tmp_path, mem_available=60, swap_used=6.2, load=3.4,
+                      procs=[(20, "python3", 0.05, 1000), (700, "rsession", 14.0, 1000)])
+    cmd = ["bash", str(REPO / "scripts" / "crest_paper_bench.sh"), "--workdir", str(tmp_path / "wd"), "--memory-cap-gb", "92", "--preflight-only"]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=_driver_env(tmp_path, proc))
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "Host pre-flight" in r.stdout and "rsession" in r.stdout and "sudo swapoff -a" in r.stdout and "NOT READY" in r.stdout
+    r = subprocess.run([*cmd, "--allow-dirty-host"], capture_output=True, text=True, timeout=120, env=_driver_env(tmp_path, proc))
+    assert r.returncode == 0 and "DIRTY HOST ALLOWED" in r.stdout, r.stdout + r.stderr
+    quiet = _fake_proc(tmp_path / "quiet", procs=[(20, "python3", 0.1, 1000)])
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=_driver_env(tmp_path, quiet))
+    assert r.returncode == 0 and "READY" in r.stdout, r.stdout + r.stderr
+    r = subprocess.run([*cmd[:-1], "--memory-cap-gb", "auto", "--preflight-only"], capture_output=True, text=True, timeout=120,
+                       env=_driver_env(tmp_path, quiet))                                  # auto = 3/4 of this machine's RAM
+    assert r.returncode == 0 and "memory cap" in r.stdout, r.stdout + r.stderr
+
+
+@pytest.mark.baseline_fails(ref="rc0", raises=AssertionError, match=r"preflight")
+def test_a_timed_pass_runs_the_preflight_before_any_work_and_records_the_override():
+    assert "host_preflight" in SCRIPT, "the driver runs no host pre-flight"
+    first_work = SCRIPT.index('bold "2. CREST source')
+    assert SCRIPT.index("1b. Host pre-flight") < first_work and "--allow-dirty-host" in _driver("--help").stdout
+    assert 'host_preflight "$MEM_CAP" "$OUT/env/preflight.jsonl"' in SCRIPT
+    assert '"allow_dirty_host": $([[ $ALLOW_DIRTY -eq 1 ]] && echo True || echo False)' in SCRIPT, "the override is not in meta.json"
+    assert '[[ $DRY -eq 0 && "$OS" == "Linux" ]]' in SCRIPT, "the pre-flight must be skipped by --dry-run and on other systems"
+
+
+# --------------------------------------------------------------------------- report: why a run died, the host, the DE strata
+def _raw_run(raw, tool, dataset, threads, status, **extra):
+    rec = {"tool": tool, "dataset": dataset, "profile": "core", "threads": threads, "repeat": 0, "status": status, **extra}
+    (raw / f"{tool}__{dataset}__core__t{threads}__r0.json").write_text(json.dumps(rec))
+
+
+@pytest.mark.baseline_fails(ref="rc0", raises=AttributeError, match=r"failure_label")
+def test_a_cell_whose_runs_died_shows_the_status_the_reason_and_the_peak_not_a_bare_failed(summarize, tmp_path):
+    label = summarize.failure_label
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    _raw_run(raw, "scanpy", "neurons_1m", 64, "oom", memory_cap_gb=92.0, memory_peak_gb=91.7, oom_kill_events=1,
+             error="out of memory at the per-run cap of 92 GB (scope peak 91.7 of 92 GB)")
+    _raw_run(raw, "scanpy", "neurons_1m", 1, "killed_external", memory_cap_gb=92.0, memory_peak_gb=38.7, oom_kill_events=0,
+             error="killed by SIGKILL while the scope was below its cap")
+    _raw_run(raw, "scanpy", "covid", 1, "failed", error="timeout", timeout_seconds=39273)
+    _raw_run(raw, "crest", "covid", 64, "error", error="exit 1: ValueError: The number of threads must be between 1 and 8")
+    steps = {s: {"seconds": 1.0, "parallelism": 1.0, "peak_rss_gb": 1.0} for s in summarize.CORE_STEPS}
+    _raw_run(raw, "crest", "pbmc3k", 8, "ok", n_cells=2700, total_seconds=10.0, startup_seconds=1.0, end_to_end_seconds=11.0,
+             peak_rss_gb=1.0, baseline_rss_gb=0.5, steps=steps, pinned=True)
+    df = summarize.load_runs(raw)
+    assert {"error", "memory_cap_gb", "memory_peak_gb", "oom_kill_events", "timeout_seconds"} <= set(df.columns)
+    neurons = df.filter(pl.col("dataset") == "neurons_1m")
+    assert label(neurons) == "killed_external @1: peak 38.7 of 92 GB; oom (cap hit) @64: peak 91.7 of 92 GB"
+    assert label(df.filter(pl.col("dataset") == "covid").filter(pl.col("tool") == "scanpy")) == "failed @1: timeout after 10.9 h"
+    assert label(df.filter((pl.col("tool") == "crest") & (pl.col("status") != "ok"))).startswith("failed @64: ValueError: The number of threads")
+    # the cell of the headline table
+    table = summarize.main_table(df, 64, None, endpoint="core")
+    row = table.filter(pl.col("dataset") == "neurons_1m")
+    assert row["scanpy_failure"][0] == label(neurons) and row["crest_failure"][0] is None
+    shown = summarize.compact_main(table).filter(pl.col("dataset") == "neurons_1m")
+    assert shown["scanpy (s)"][0] == label(neurons) and shown["scanpy (s)"][0] != "failed"
+
+
+@pytest.mark.baseline_fails(ref="rc0", raises=AttributeError, match=r"failed_runs_section")
+def test_the_failed_runs_section_keeps_oom_killed_external_and_failed_apart(summarize):
+    section = summarize.failed_runs_section
+    att = pl.DataFrame([
+        {"tag": "a", "status": "ok", "tool": "crest", "dataset": "kang", "profile": "core", "threads": 8, "repeat": 0},
+        {"tag": "b", "status": "oom", "tool": "scanpy", "dataset": "neurons_1m", "profile": "core", "threads": 64, "repeat": 0,
+         "reason": "out of memory at the per-run cap of 92 GB", "memory_peak_gb": 91.7, "memory_cap_gb": 92.0},
+        {"tag": "c", "status": "killed_external", "tool": "scanpy", "dataset": "neurons_1m", "profile": "core", "threads": 1, "repeat": 0,
+         "reason": "killed by SIGKILL while the scope was below its cap", "memory_peak_gb": 38.7, "memory_cap_gb": 92.0},
+        {"tag": "d", "status": "failed", "tool": "crest", "dataset": "parse_pbmc", "profile": "core", "threads": 1, "repeat": 0,
+         "reason": "timeout", "timeout_seconds": 7200},
+        {"tag": "d", "status": "ok", "tool": "crest", "dataset": "parse_pbmc", "profile": "core", "threads": 1, "repeat": 0},
+        {"tag": "e", "status": "skipped", "tool": "crest", "dataset": "kang", "profile": "core", "threads": 8, "repeat": 0}],
+        infer_schema_length=None)
+    text = section(att, pl.DataFrame())
+    heads = [ln for ln in text.splitlines() if ln.startswith("### ")]
+    assert heads == ["### Out of memory at the per-run cap (`oom`)", "### Killed from outside the scope (`killed_external`)",
+                     "### Other failures (`failed`)"]
+    oom, ext, other = (p for p in text.split("### ")[1:])
+    assert "neurons_1m" in oom and "91.7" in oom and "killed by SIGKILL" not in oom
+    assert "38.7" in ext and "run again on resume" in ext and "out of memory at the per-run cap of 92 GB" not in ext
+    assert "parse_pbmc" in other and "timeout" in other and "True" in other        # a later attempt succeeded
+    assert "1 oom (cap hit), 1 killed_external, 1 failed" in text and "1 skipped on resume" in text
+    assert "none" in section(att.filter(pl.col("status") != "oom"), pl.DataFrame()).split("### ")[1]
+
+
+@pytest.mark.baseline_fails(ref="rc0", raises=AttributeError, match=r"dirty_host_banner")
+def test_a_pass_started_on_a_dirty_host_is_flagged_in_the_report_header(summarize, tmp_path):
+    banner = summarize.dirty_host_banner
+    assert banner(tmp_path) == "", "no pre-flight record: no banner"
+    (tmp_path / "env").mkdir()
+    rec = {"clean": True, "allow_dirty_host": False, "dirty_host_allowed": False, "failed": []}
+    (tmp_path / "env" / "preflight.jsonl").write_text(json.dumps(rec) + "\n")
+    assert banner(tmp_path) == ""
+    dirty = {"clean": False, "allow_dirty_host": True, "dirty_host_allowed": True, "failed": ["swap in use", "MemAvailable"]}
+    with open(tmp_path / "env" / "preflight.jsonl", "a") as f:                 # a continued pass adds its own line
+        f.write(json.dumps(dirty) + "\n" + json.dumps(rec) + "\n")
+    text = banner(tmp_path)
+    assert text.startswith("> **DIRTY HOST") and "swap in use" in text and "MemAvailable" in text and "1 start(s)" in text
+    plan = {"args": {"memory_cap_gb": 92.0, "timeout": 0}}
+    assert "92 GB" in summarize.pass_conditions(plan) and "2.5 x" in summarize.pass_conditions(plan)
+    assert "3600 s for every run" in summarize.pass_conditions({"args": {"memory_cap_gb": 0, "timeout": 3600}})
+
+
+@pytest.mark.baseline_fails(ref="rc0", raises=AssertionError, match=r"strata tested")
+def test_the_module_table_says_how_many_strata_the_pseudobulk_step_tested(summarize):
+    rows = [{"tool": tool, "dataset": "covid_stephenson", "profile": "full", "threads": 64, "status": "ok", "n_cells": 647366,
+             "step:pseudobulk_deseq2": 12.0 if tool == "crest" else None, "pb_design": "~ Status", "pb_strata": 43, "pb_tested": 37,
+             "pb_skipped": 6} for tool in ("crest", "scanpy")]
+    t = summarize.module_table(pl.DataFrame(rows, infer_schema_length=None))
+    assert t.height == 1 and t["module"][0] == "pseudobulk_deseq2"
+    assert "note" in t.columns, f"the module table does not say how many strata tested: {t.columns}"
+    assert t["note"][0] == "37 of 43 strata tested, design ~ Status", t.to_dicts()
