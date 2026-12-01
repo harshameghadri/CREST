@@ -126,7 +126,8 @@ wherever its 9.7M cells are mentioned.
   together, and this is stated wherever the 64-thread numbers appear.
 * **Controls (never in any statistic):** the same run unpinned at 8 threads, and the default-settings control above,
   on the thread-scan dataset. FILL: datasets and thread counts if different.
-* Resume: a run whose JSON exists with status `ok` is skipped; every attempt is appended to `attempts.jsonl`.
+* Resume: a run whose JSON exists with status `ok` is skipped, and so is an `oom` obtained at the same cap (section 11); every
+  attempt is appended to `attempts.jsonl`.
 
 ## 8. Memory
 
@@ -170,7 +171,19 @@ wherever its 9.7M cells are mentioned.
 * A CREST or R failure on a dataset is a reported result, unless the problem is critical by the release rules (silently
   wrong results on plausible input, a crash on plausible input, or a false published claim); then the code is fixed before
   the run, not during it.
-* Out-of-memory kills and timeouts (`--timeout`, FILL) are recorded as failed runs with their reason.
+* Out-of-memory kills and timeouts (`--timeout`, FILL) are recorded as unfinished runs with their reason. Every run starts in its own
+  memory scope (`systemd-run --user --scope`, `MemoryMax` = the cap, swap off), so that one run's kill ends that run only, and runs
+  under a small wrapper (`scope_report.py`) that writes the scope's cgroup counters (`memory.events`, `memory.peak`) before the scope
+  disappears. Per-run memory cap: FILL (`--memory-cap-gb`; default 3/4 of the RAM, 92 GB on the 123 GB workstation of the shake-down).
+* **Status of a run that died by SIGKILL**, decided from those counters and never from the exit code alone:
+  `oom` only when the scope's own limit was hit: the kernel counted a kill in the scope (`oom_kill` >= 1), the limit triggered it
+  (`oom` >= 1, when the kernel reports it) and the scope's peak reached 0.9 x the cap. `killed_external` when the scope's peak stayed
+  below that, or the kernel counted no kill in it: systemd-oomd or the machine-wide out-of-memory killer ended the run under memory
+  pressure that other processes caused. Both records carry the cap and the scope's peak. `failed` for every other unfinished run: an
+  exit code that is not a kill, a timeout (never `oom`), and a SIGKILL whose origin the counters cannot tell (no scope, no counters).
+  A `killed_external` run says nothing about the tool's memory use and is not reported as an out-of-memory result.
+* **Resume.** An `oom` result obtained at the same cap, whose own record shows a peak of at least 0.9 x the cap, is kept. Every
+  other unfinished run, `killed_external` and `failed` included, is run again; every attempt stays in `attempts.jsonl`.
 * **Required result files** per planned (tool, dataset, threads, repeat): its JSON always; for a successful run also its
   timeline CSV; for the run that saves outputs also the per-cell `.outputs.npz`. `summarize.py` exits non-zero when
   one is missing; the report of a draft made with `--allow-incomplete` carries an INCOMPLETE banner.

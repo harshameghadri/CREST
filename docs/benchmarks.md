@@ -160,8 +160,15 @@ headline rule) are fixed before it in `bench/paper/PREREGISTRATION.md`.
   reported next to the idiomatic one in its own table.
 * **Monitoring.** RSS every 50 ms, per-core utilisation and clock speed, RAPL energy where
   available, and per-step wall and CPU time.
-* **Failures are data.** Out-of-memory kills and timeouts are recorded as failed runs with
-  the reason, never dropped.
+* **Failures are data.** Out-of-memory kills and timeouts are recorded as unfinished runs with
+  the reason, never dropped. With `--memory-cap-gb N` (the driver's default is three quarters of the RAM) every run starts in
+  its own memory scope (`systemd-run --user --scope`, `MemoryMax` = the cap, swap off), under a wrapper that reads the
+  scope's cgroup counters before the scope disappears. A run that died by SIGKILL is recorded as `oom` when the scope's own
+  limit was hit (the kernel counted a kill in the scope and the scope's peak reached 0.9 x the cap) and as `killed_external`
+  when the scope stayed below that: `systemd-oomd` or the machine-wide out-of-memory killer ended it under memory
+  pressure that other jobs caused. Both records carry the cap and the peak; a `killed_external` run says nothing about the
+  tool's memory use. Timeouts and every other failure stay `failed`. A resumed pass keeps an `oom` obtained at the same cap
+  and runs every other unfinished run again, `killed_external` and `failed` included.
 * **Statistics.** Medians with the min–max range and the number of repeats, the min–max envelope of every
   speed-up ratio, Mann–Whitney U with Hodges–Lehmann estimates on the samples behind the headline, log–log
   scaling exponents per series (real subsamples as the primary series, the synthetic supplement labelled), and
