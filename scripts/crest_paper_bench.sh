@@ -66,8 +66,10 @@
 #                          the tuning pilot for each (tool, dataset) and all cores (needs --pilot)
 #   --stamp NAME           name of the results directory below <workdir>/results (default: <host>-<date>-<time>); an existing
 #                          directory is continued: finished runs are skipped, the others are run again
-#   --memory-cap-gb N      every run starts in its own memory scope of N GB (systemd-run --user --scope); a run that is killed for
-#                          lack of memory is recorded as status 'oom' and the pass goes on (default auto: 3/4 of the RAM; 0 = no cap)
+#   --memory-cap-gb N      every run starts in its own memory scope of N GB (systemd-run --user --scope); a run that hits the cap
+#                          is recorded as status 'oom', one that is killed from outside while the scope is far below its cap
+#                          (systemd-oomd, the machine-wide killer) as 'killed_external', and the pass goes on (default auto: 3/4 of
+#                          the RAM; 0 = no cap)
 #   --allow-incomplete     write a draft report although required result files are missing
 #   --module-repeats K     repeats of the optional-module runs       (default: 3; 2 in the quick/smoke tiers)
 #   --scrublet-max-cells N skip Scrublet in module runs above N cells (default: 150000; 0 = never skip)
@@ -150,7 +152,7 @@ while [[ $# -gt 0 ]]; do
     --install-rust) INSTALL_RUST=1; shift ;;
     --list-datasets) LIST=1; shift ;;
     --dry-run) DRY=1; shift ;;
-    -h|--help) sed -n '2,93p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,95p' "$0"; exit 0 ;;
     *) echo "unknown option: $1 (see --help)"; exit 2 ;;
   esac
 done

@@ -45,9 +45,13 @@ Design choices for publishable numbers:
 * a run killed by the OS (out of memory) or by the timeout is recorded as a
   failed run with its reason, never silently dropped;
 * memory scope: with ``--memory-cap-gb`` every run starts in its own systemd scope (``MemoryMax`` = the cap, swap off, the
-  CPU weight of the scope the pass runs in), so that one run's out-of-memory kill ends that run only. Such a run is recorded with
-  status ``oom``, the cap and the scope's peak memory, and the pass goes on; a resumed pass keeps an ``oom`` result
-  that was obtained at the same cap and runs the other failed runs again;
+  CPU weight of the scope the pass runs in), so that one run's out-of-memory kill ends that run only. The run is started
+  through ``scope_report.py``, which writes the scope's cgroup counters (``memory.events``, ``memory.peak``) before the scope
+  disappears. A run that died by SIGKILL is recorded as ``oom`` when the scope's own limit was hit (the kernel counted a kill
+  and the scope's peak reached 0.9 x the cap) and as ``killed_external`` when the scope stayed far below its cap (systemd-oomd
+  or the machine-wide out-of-memory killer acting on pressure that other jobs caused); both records carry the cap and the
+  peak, and the pass goes on. A resumed pass keeps an ``oom`` result that was obtained at the same cap and runs every other
+  unfinished run again, ``killed_external`` and ``failed`` included;
 * the plan is resumable: runs whose JSON already exists with status ok are skipped;
 * every attempt (ok, failed, timed out, skipped on resume) is appended to
   ``attempts.jsonl``, which is never truncated: a resume that succeeds on retry does not
@@ -241,17 +245,28 @@ def memory_scope_available() -> bool:
     return r.returncode == 0
 
 
-def scope_command(cmd: list[str], cap_gb: float, unit: str, cpu_weight: int | None = None) -> list[str]:
-    """``cmd`` started in its own scope: memory limit ``cap_gb`` GB, no swap, optionally a CPU weight."""
+OOM_PEAK_FRACTION = 0.9   # a kill counts as a hit of the cap only when the scope's peak reached this fraction of it
+SIGKILLED = (-9, 137)     # return code of a process the kernel (or systemd-oomd) ended with SIGKILL, directly or via the wrapper
+
+
+def scope_command(cmd: list[str], cap_gb: float, unit: str, cpu_weight: int | None = None,
+                  report: Path | None = None) -> list[str]:
+    """``cmd`` started in its own scope: memory limit ``cap_gb`` GB, no swap, optionally a CPU weight. With ``report`` the
+    command runs under ``scope_report.py``, which writes the scope's memory counters to that file when the command ends."""
     props = ["-p", f"MemoryMax={cap_gb:g}G", "-p", "MemorySwapMax=0"]
     if cpu_weight:
         props += ["-p", f"CPUWeight={int(cpu_weight)}"]
-    return ["systemd-run", "--user", "--scope", "--quiet", f"--unit={unit}", *props, "--", *cmd]
+    inner = list(cmd)
+    if report is not None:
+        inner = [sys.executable, str(HERE / "scope_report.py"), "--report", str(report), "--", *cmd]
+    return ["systemd-run", "--user", "--scope", "--quiet", f"--unit={unit}", *props, "--", *inner]
 
 
 def scope_result(unit: str) -> tuple[str | None, float | None]:
-    """(result, peak memory in GB) of a finished scope; ``result`` is ``oom-kill`` after an out-of-memory kill.
-    The failed scope is cleared afterwards. (None, None) when systemd cannot be asked."""
+    """(result, peak memory in GB) that systemd holds for a scope, or (None, None) when it cannot be asked. Only a
+    fallback for a run whose wrapper left no report: right after the last process exits the unit may still be active
+    with ``Result=success`` (checked on the workstation after a real out-of-memory kill), so a result other than
+    ``oom-kill`` says nothing. The scope is cleared afterwards."""
     try:
         r = subprocess.run(["systemctl", "--user", "show", f"{unit}.scope", "-p", "Result", "-p", "MemoryPeak"],
                            capture_output=True, text=True, timeout=30)
@@ -261,6 +276,74 @@ def scope_result(unit: str) -> tuple[str | None, float | None]:
         return None, None
     peak = kv.get("MemoryPeak", "")
     return kv.get("Result") or None, (int(peak) / 2**30 if peak.isdigit() else None)
+
+
+def scope_counters(unit: str, report: Path | None) -> dict | None:
+    """What is known about the memory of a finished scope: ``{"peak_gb", "oom_kill", "limit_hits", "signal", "source"}``,
+    or None when nothing is. ``oom_kill`` is the number of processes the kernel's out-of-memory killer ended in the scope
+    for any reason (machine-wide kills included), ``limit_hits`` the number of times the scope's own limit triggered it
+    (None when the kernel does not report it), ``signal`` the signal that ended the run. The wrapper's report is read
+    first (the cgroup counters, written while the scope still existed); if there is none, systemd is asked, where only an
+    ``oom-kill`` result counts as a kill and its absence leaves ``oom_kill`` unknown (None)."""
+    try:
+        rep = json.loads(Path(report).read_text()) if report else None
+    except (OSError, ValueError):
+        rep = None
+    if isinstance(rep, dict) and rep.get("peak_bytes") is not None:
+        ev = rep.get("events") or {}
+        return {"peak_gb": rep["peak_bytes"] / 2**30, "oom_kill": ev.get("oom_kill"), "limit_hits": ev.get("oom"),
+                "signal": rep.get("signal"), "source": "cgroup"}
+    result, peak = scope_result(unit)
+    if result is None and peak is None:
+        return None
+    return {"peak_gb": peak, "oom_kill": 1 if result == "oom-kill" else None, "limit_hits": None,
+            "signal": (rep or {}).get("signal"), "source": "systemd"}
+
+
+def classify_failure(rc, cap_gb: float | None, counters: dict | None) -> tuple[str, str]:
+    """(status, reason) of a run that did not finish. ``rc`` is the return code or ``"timeout"``.
+
+    * ``oom``: killed by SIGKILL, the kernel counted a kill in the scope, the scope's own limit triggered it (when the
+      kernel reports that) and the scope's peak reached ``OOM_PEAK_FRACTION`` x the cap: the cap was hit;
+    * ``killed_external``: killed by SIGKILL while the scope's peak stayed below that, or without a kill counted in the scope:
+      systemd-oomd or the machine-wide out-of-memory killer acting on pressure that other processes caused;
+    * ``failed``: everything else, including a SIGKILL whose origin the counters cannot tell (no scope, no counters).
+    """
+    if rc == "timeout":
+        return "failed", "timeout"
+    c = counters or {}
+    if rc not in SIGKILLED and c.get("signal") != 9:
+        return "failed", f"exit {rc}"
+    peak = c.get("peak_gb")
+    if not cap_gb or peak is None:
+        return "failed", "killed by SIGKILL (no memory-scope counters: the cause is not known)"
+    where = f"scope peak {peak:.1f} of {cap_gb:g} GB"
+    at_cap = peak >= OOM_PEAK_FRACTION * cap_gb
+    if c.get("oom_kill") and at_cap and c.get("limit_hits") != 0:
+        return "oom", f"out of memory at the per-run cap of {cap_gb:g} GB ({where})"
+    if c.get("oom_kill") is None and at_cap:
+        return "failed", f"killed by SIGKILL at {where}; the kernel's counters are missing, so a cap hit cannot be told from an outside kill"
+    return "killed_external", (f"killed by SIGKILL while the scope was below its cap ({where}): memory pressure from other jobs "
+                               "(systemd-oomd or the machine-wide out-of-memory killer), not the per-run cap")
+
+
+def oom_result_stands(prev: dict, cap: float | None) -> bool:
+    """True when a recorded ``oom`` result is kept on resume: obtained at this cap, and its own record shows the scope
+    reached ``OOM_PEAK_FRACTION`` x the cap (an ``oom`` without that evidence, from an earlier classification, is run again)."""
+    peak = prev.get("memory_peak_gb")
+    return bool(cap and prev.get("status") == "oom" and prev.get("memory_cap_gb") == cap
+                and peak is not None and peak >= OOM_PEAK_FRACTION * cap)
+
+
+def _own_result(js: Path, t0: float) -> dict | None:
+    """The JSON record this attempt wrote, or None when it left none. A file older than the attempt belongs to an
+    earlier attempt (a killed run writes nothing) and must not give the new failure the old one's reason."""
+    try:
+        if js.stat().st_mtime_ns < int(t0 * 1e9):
+            return None
+        return json.loads(js.read_text())
+    except (OSError, ValueError):
+        return None
 
 
 def run(job: dict, a, log_dir: Path, raw: Path | None = None, force: bool = False) -> str:
@@ -276,7 +359,7 @@ def run(job: dict, a, log_dir: Path, raw: Path | None = None, force: bool = Fals
         if prev.get("status") == "ok":
             _log_attempt(a, {**rec, "status": "skipped", "reason": "already ok (resume)", "seconds": 0.0})
             return "skip"
-        if prev.get("status") == "oom" and cap and prev.get("memory_cap_gb") == cap:
+        if oom_result_stands(prev, cap):
             _log_attempt(a, {**rec, "status": "skipped", "reason": f"out of memory at the same cap of {cap:g} GB (resume)",
                              "seconds": 0.0})
             return "skip"
@@ -298,10 +381,12 @@ def run(job: dict, a, log_dir: Path, raw: Path | None = None, force: bool = Fals
         cmd.append("--save-outputs")
     if job["profile"] == "full" and a.scrublet_max_cells:
         cmd += ["--scrublet-max-cells", str(a.scrublet_max_cells)]
-    unit = None
+    unit = report = None
     if cap:
         unit = f"crest-bench-{os.getpid()}-{int(time.time() * 1000) % 10**9}"
-        cmd = scope_command(cmd, cap, unit, getattr(a, "cpu_weight", None))
+        report = log_dir / f"{tag}.scope.json"
+        report.unlink(missing_ok=True)
+        cmd = scope_command(cmd, cap, unit, getattr(a, "cpu_weight", None), report)
     t0 = time.time()
     env["CREST_BENCH_SPAWN_TIME"] = repr(t0)   # run_one measures its start-up from here
     with open(log_dir / f"{tag}.log", "w") as lf:
@@ -314,7 +399,7 @@ def run(job: dict, a, log_dir: Path, raw: Path | None = None, force: bool = Fals
             rc = "timeout"
     el = time.time() - t0
     if rc == 0:
-        own = json.loads(js.read_text()) if js.exists() else {}
+        own = _own_result(js, t0) or {}
         quiet = own.get("quiet") or {}
         if own:  # what the planner decided, next to what the process measured of itself
             own["harness"] = {"process_wall_seconds": el, "settings": job["settings"], "pin_planned": job["pin"],
@@ -324,31 +409,28 @@ def run(job: dict, a, log_dir: Path, raw: Path | None = None, force: bool = Fals
                          "median_foreign_busy_cores": quiet.get("median_foreign_busy_cores"),
                          "quiet_violation": bool(quiet.get("violated"))})
         return "ok"
-    reason = "timeout" if rc == "timeout" else ("killed (likely out of memory)" if rc in (-9, 137) else f"exit {rc}")
-    oom, peak = False, None
-    if unit and rc != "timeout":
-        result, peak = scope_result(unit)
-        oom = result == "oom-kill" or (result is None and rc in (-9, 137))
-    own = json.loads(js.read_text()) if js.exists() else None
-    if oom:
-        reason = f"out of memory at the per-run cap of {cap:g} GB" + (f" (scope peak {peak:.1f} GB)" if peak else "")
+    counters = scope_counters(unit, report) if unit and rc != "timeout" else None
+    status, reason = classify_failure(rc, cap, counters)
+    mem = {"memory_cap_gb": cap, "memory_peak_gb": (counters or {}).get("peak_gb")} if counters else {}
+    own = _own_result(js, t0)
+    if status in ("oom", "killed_external"):
         js.write_text(json.dumps({**(own or {}), "tool": job["tool"], "dataset": job["dataset"], "threads": job["threads"],
-                                  "repeat": job["repeat"], "profile": job["profile"], "status": "oom",
+                                  "repeat": job["repeat"], "profile": job["profile"], "status": status,
                                   "control": job.get("control"), "variant": job.get("variant"), "error": reason,
-                                  "memory_cap_gb": cap, "memory_peak_gb": peak, "total_seconds": el,
+                                  **mem, "oom_kill_events": counters.get("oom_kill"), "total_seconds": el,
                                   "steps": (own or {}).get("steps", {})}, indent=1, default=float))
-        _log_attempt(a, {**rec, "status": "oom", "returncode": rc, "reason": reason, "memory_cap_gb": cap,
-                         "seconds": el, "log": str(log_dir / f"{tag}.log")})
-        return f"oom: {reason}"
+        _log_attempt(a, {**rec, "status": status, "returncode": rc, "reason": reason, **mem,
+                         "oom_kill_events": counters.get("oom_kill"), "seconds": el, "log": str(log_dir / f"{tag}.log")})
+        return f"{status}: {reason}"
     if own is not None and own.get("status") == "error" and own.get("error"):
         reason = f"{reason}: {own['error']}"  # run_one caught the exception and recorded it
     elif own is None or own.get("status") == "ok":  # no JSON from this attempt (killed), or a stale ok one
         js.write_text(json.dumps({"tool": job["tool"], "dataset": job["dataset"], "threads": job["threads"],
                                   "repeat": job["repeat"], "profile": job["profile"], "status": "failed",
                                   "control": job.get("control"), "variant": job.get("variant"),
-                                  "error": reason, "total_seconds": el, "steps": {}}, indent=1))
+                                  "error": reason, **mem, "total_seconds": el, "steps": {}}, indent=1))
     _log_attempt(a, {**rec, "status": "failed", "returncode": rc if rc != "timeout" else None, "reason": reason,
-                     "seconds": el, "log": str(log_dir / f"{tag}.log")})
+                     **mem, "seconds": el, "log": str(log_dir / f"{tag}.log")})
     return f"failed: {reason}"
 
 
@@ -472,7 +554,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--timeout", type=int, default=7200)
     ap.add_argument("--memory-cap-gb", type=float, default=0,
                     help="start every run in its own memory scope of this many GB (systemd-run --user --scope; 0 = no cap): "
-                         "an out-of-memory kill is then recorded as status 'oom' for that run and the pass goes on")
+                         "a run that hits the cap is recorded as status 'oom', one that is killed from outside while "
+                         "far below the cap as 'killed_external', and the pass goes on")
     ap.add_argument("--sample-interval", type=float, default=0.05, help="memory and load sampling interval (s)")
     ap.add_argument("--no-quiet-rerun", action="store_true", help="do not re-run runs that violate the quiet-host rule")
     ap.add_argument("--no-pin", action="store_true", help="no pinning for any run")

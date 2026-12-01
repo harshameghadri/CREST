@@ -2252,6 +2252,10 @@ def test_scope_command_limits_memory_without_swap_and_keeps_the_cpu_weight(run_a
     assert "--unit=unit1" in cmd and "MemoryMax=92G" in cmd and "MemorySwapMax=0" in cmd and "CPUWeight=20" in cmd
     assert cmd[cmd.index("--") + 1:] == ["python", "run_one.py", "--tool", "crest"]
     assert not any(c.startswith("CPUWeight") for c in run_all.scope_command(["x"], 8, "u"))
+    # with a report file the command runs under the wrapper that records the scope's counters before the scope goes
+    inner = run_all.scope_command(["python", "run_one.py"], 92, "unit1", report=Path("r.json"))
+    inner = inner[inner.index("--") + 1:]
+    assert inner[1].endswith("scope_report.py") and inner[2:] == ["--report", "r.json", "--", "python", "run_one.py"], inner
 
 
 class _FakePopen:
@@ -2264,11 +2268,13 @@ class _FakePopen:
         self.pid = 4242
 
     def wait(self, timeout=None):
+        if type(self).returncode == "timeout" and timeout is not None:
+            raise subprocess.TimeoutExpired("run", timeout)
         return type(self).returncode
 
 
 def _oom_job():
-    import protocol
+    protocol = _need("protocol")
     return {"dataset": "pbmc3k", "tool": "scanpy", "threads": 1, "profile": "core", "save": False, "pin": True,
             "variant": "default", "control": None, "repeat": 0, "settings": protocol.variant_settings("scanpy", "default", 1)}
 
@@ -2280,58 +2286,144 @@ def _oom_args(tmp_path, cap):
                      memory_cap_gb=cap, cpu_weight=20, no_pin=False)
 
 
-@pytest.mark.baseline_fails(ref="rc0", raises=AttributeError, match=r"scope_result")
-def test_an_out_of_memory_kill_is_recorded_as_status_oom_and_ends_only_that_run(run_all, monkeypatch, tmp_path):
-    _FakePopen.calls, _FakePopen.returncode = [], 137
+def _counters(peak, kills, hits, sig=9):
+    """What scope_counters returns: the scope's peak (GB), the kernel's kill count, how often the scope's own limit
+    triggered the killer (None: not reported) and the signal that ended the run."""
+    return {"peak_gb": peak, "oom_kill": kills, "limit_hits": hits, "signal": sig, "source": "cgroup"}
+
+
+def _one_run(run_all, monkeypatch, tmp_path, rc, counters, cap=92):
+    """One scanpy run on pbmc3k in a fake scope: the process ends with ``rc``, the scope reader answers ``counters``."""
+    _FakePopen.returncode = rc
     monkeypatch.setattr(run_all.subprocess, "Popen", _FakePopen)
-    monkeypatch.setattr(run_all, "scope_result", lambda unit: ("oom-kill", 91.7))
-    a, job = _oom_args(tmp_path, 92), _oom_job()
-    status = run_all.run(job, a, tmp_path / "logs", tmp_path / "raw")
-    assert status.startswith("oom") and "92 GB" in status
+    monkeypatch.setattr(run_all.os, "killpg", lambda pid, sig: None)      # the fake run has no process group to end
+    monkeypatch.setattr(run_all, "scope_counters", lambda unit, report: counters)
+    status = run_all.run(_oom_job(), _oom_args(tmp_path, cap), tmp_path / "logs", tmp_path / "raw")
+    rec = json.loads((tmp_path / "raw" / "scanpy__pbmc3k__core__t1__r0.json").read_text()) if status != "skip" else None
+    att = [json.loads(x) for x in (tmp_path / "attempts.jsonl").read_text().splitlines()]
+    return status, rec, att[-1]
+
+
+@pytest.mark.baseline_fails(ref="rc0", raises=AttributeError, match=r"scope_counters")
+def test_a_kill_at_the_cap_is_recorded_as_status_oom_and_ends_only_that_run(run_all, monkeypatch, tmp_path):
+    _FakePopen.calls = []
+    monkeypatch.setattr(run_all, "scope_counters", lambda unit, report: _counters(91.7, 1, 1))
+    status, rec, att = _one_run(run_all, monkeypatch, tmp_path, 137, _counters(91.7, 1, 1))
+    assert status.startswith("oom") and "92 GB" in status and "91.7 of 92 GB" in status
     cmd = _FakePopen.calls[0]
     assert cmd[0] == "systemd-run" and "MemoryMax=92G" in cmd and "--tool" in cmd[cmd.index("--"):]
-    rec = json.loads((tmp_path / "raw" / "scanpy__pbmc3k__core__t1__r0.json").read_text())
-    assert rec["status"] == "oom" and rec["memory_cap_gb"] == 92 and rec["memory_peak_gb"] == 91.7
-    att = [json.loads(x) for x in (tmp_path / "attempts.jsonl").read_text().splitlines()]
-    assert att[-1]["status"] == "oom" and att[-1]["memory_cap_gb"] == 92
+    assert rec["status"] == "oom" and rec["memory_cap_gb"] == 92 and rec["memory_peak_gb"] == 91.7 and rec["oom_kill_events"] == 1
+    assert att["status"] == "oom" and att["memory_cap_gb"] == 92 and att["memory_peak_gb"] == 91.7
 
 
-@pytest.mark.baseline_fails(ref="rc0", raises=AttributeError, match=r"scope_result")
-def test_a_resumed_pass_keeps_an_oom_result_at_the_same_cap_and_retries_it_at_another(run_all, monkeypatch, tmp_path):
-    _FakePopen.calls, _FakePopen.returncode = [], 137
-    monkeypatch.setattr(run_all.subprocess, "Popen", _FakePopen)
-    monkeypatch.setattr(run_all, "scope_result", lambda unit: ("oom-kill", 91.7))
+@pytest.mark.baseline_fails(ref="rc0", raises=AttributeError, match=r"scope_counters")
+def test_a_sigkill_far_below_the_cap_is_killed_external_with_its_peak_and_cap(run_all, monkeypatch, tmp_path):
+    # systemd-oomd ends the scope at 38.7 GB of 92 GB: not a hit of the cap, and the run is not recorded as oom
+    status, rec, att = _one_run(run_all, monkeypatch, tmp_path, -9, _counters(38.7, 0, 0))
+    assert status.startswith("killed_external") and "38.7 of 92 GB" in status
+    assert rec["status"] == "killed_external" and rec["memory_cap_gb"] == 92 and rec["memory_peak_gb"] == 38.7
+    assert att["status"] == "killed_external" and att["memory_peak_gb"] == 38.7 and att["returncode"] == -9
+    # the kernel's machine-wide killer counts a kill in the scope too, but the scope's own limit never triggered it
+    status, rec, _ = _one_run(run_all, monkeypatch, tmp_path, 137, _counters(88.0, 1, 0))
+    assert status.startswith("killed_external") and rec["status"] == "killed_external"
+    # a kill counted at a peak below 0.9 x the cap is not a hit of the cap either
+    assert _one_run(run_all, monkeypatch, tmp_path, 137, _counters(60.0, 1, 1))[0].startswith("killed_external")
+
+
+@pytest.mark.baseline_fails(ref="rc0", raises=AttributeError, match=r"classify_failure")
+def test_failures_are_told_apart_by_the_return_code_and_the_scope_counters(run_all):
+    cases = [  # rc, cap, counters, expected status
+        (137, 92, _counters(91.7, 1, 1), "oom"),
+        (-9, 92, _counters(92.0, 1, None), "oom"),            # the kernel does not report limit hits: the other two decide
+        (-9, 100, _counters(90.0, 2, 3), "oom"),              # exactly 0.9 x the cap counts
+        (-9, 100, _counters(89.9, 1, 1), "killed_external"),  # just below
+        (-9, 92, _counters(38.7, 0, 0), "killed_external"),   # systemd-oomd: no kernel kill, far below the cap
+        (-9, 92, _counters(37.7, 1, 0), "killed_external"),   # machine-wide kill
+        (-9, 92, _counters(91.0, 0, 0), "killed_external"),   # page cache fills the scope, nothing was killed by the kernel
+        (-9, 92, _counters(91.0, None, None), "failed"),      # peak near the cap, kernel counters missing: cannot tell
+        (-9, 92, _counters(10.0, None, None), "killed_external"),
+        (-9, 92, None, "failed"),                             # no scope data
+        (-9, None, _counters(5.0, 0, 0), "failed"),           # no cap: no scope
+        (1, 92, _counters(91.7, 1, 1, sig=None), "failed"),   # an ordinary error stays failed, whatever the counters say
+        (2, 92, _counters(3.0, 0, 0, sig=None), "failed"),
+        ("timeout", 92, _counters(91.7, 1, 1), "failed"),     # a timeout is never an out-of-memory kill
+        (1, 92, _counters(91.7, 1, 1), "oom"),                # the wrapper saw SIGKILL although the exit code is another one
+    ]
+    rows = [(rc, cap, c and c["peak_gb"], run_all.classify_failure(rc, cap, c)[0], want) for rc, cap, c, want in cases]
+    assert all(got == want for *_, got, want in rows), [r for r in rows if r[3] != r[4]]
+    assert run_all.classify_failure("timeout", 92, None) == ("failed", "timeout")
+    assert run_all.classify_failure(3, 92, None) == ("failed", "exit 3")
+
+
+@pytest.mark.baseline_fails(ref="rc0", raises=AttributeError, match=r"scope_counters")
+def test_a_resumed_pass_keeps_an_oom_at_the_same_cap_and_runs_every_other_unfinished_run_again(run_all, monkeypatch, tmp_path):
+    _FakePopen.calls = []
+    assert _one_run(run_all, monkeypatch, tmp_path, 137, _counters(91.7, 1, 1))[0].startswith("oom")
     job = _oom_job()
-    run_all.run(job, _oom_args(tmp_path, 92), tmp_path / "logs", tmp_path / "raw")
-    assert run_all.run(job, _oom_args(tmp_path, 92), tmp_path / "logs", tmp_path / "raw") == "skip"
-    assert len(_FakePopen.calls) == 1
-    run_all.run(job, _oom_args(tmp_path, 64), tmp_path / "logs", tmp_path / "raw")
-    assert len(_FakePopen.calls) == 2
+    again = lambda cap: run_all.run(job, _oom_args(tmp_path, cap), tmp_path / "logs", tmp_path / "raw")   # noqa: E731
+    assert again(92) == "skip" and len(_FakePopen.calls) == 1            # kept at the same cap
+    again(64)
+    assert len(_FakePopen.calls) == 2                                    # another cap: run again
+    n = len(_FakePopen.calls)
+    for rc, c in ((137, _counters(38.7, 0, 0)), (1, _counters(3.0, 0, 0, sig=None))):   # killed_external, failed
+        _one_run(run_all, monkeypatch, tmp_path, rc, c)
+        n += 1
+        assert len(_FakePopen.calls) == n
+        again(92)
+        assert len(_FakePopen.calls) == n + 1, "an unfinished run that is not an oom is run again"
+        n += 1
+    # an oom written by an earlier classification (no evidence that the scope reached its cap) is run again, too
+    js = tmp_path / "raw" / "scanpy__pbmc3k__core__t1__r0.json"
+    js.write_text(json.dumps({"status": "oom", "memory_cap_gb": 92.0, "memory_peak_gb": 38.7}))
+    again(92)
+    assert len(_FakePopen.calls) == n + 1
+    js.write_text(json.dumps({"status": "oom", "memory_cap_gb": 92.0, "memory_peak_gb": None}))
+    again(92)
+    assert len(_FakePopen.calls) == n + 2
 
 
-@pytest.mark.baseline_fails(ref="rc0", raises=AttributeError, match=r"scope_result")
-def test_a_failure_that_is_not_an_oom_kill_stays_failed_and_the_timeout_is_never_oom(run_all, monkeypatch, tmp_path):
-    _FakePopen.calls, _FakePopen.returncode = [], 1
-    monkeypatch.setattr(run_all.subprocess, "Popen", _FakePopen)
-    monkeypatch.setattr(run_all, "scope_result", lambda unit: ("exit-code", 3.0))
-    status = run_all.run(_oom_job(), _oom_args(tmp_path, 92), tmp_path / "logs", tmp_path / "raw")
-    assert status.startswith("failed")
-    rec = json.loads((tmp_path / "raw" / "scanpy__pbmc3k__core__t1__r0.json").read_text())
-    assert rec["status"] == "failed"
-    # a SIGKILL with no answer from systemd is read as an out-of-memory kill, a timeout never is
-    _FakePopen.returncode = 137
+@pytest.mark.baseline_fails(ref="rc0", raises=AttributeError, match=r"scope_counters")
+def test_a_failure_that_is_not_a_kill_stays_failed_and_the_timeout_is_never_oom(run_all, monkeypatch, tmp_path):
+    status, rec, att = _one_run(run_all, monkeypatch, tmp_path, 1, _counters(91.7, 1, 1, sig=None))
+    assert status.startswith("failed") and rec["status"] == "failed" and att["status"] == "failed"
+    assert att["memory_peak_gb"] == 91.7                                 # the peak is kept next to the reason
+    assert _one_run(run_all, monkeypatch, tmp_path, "timeout", None)[0] == "failed: timeout"
+    # a SIGKILL about which the scope cannot be asked is not read as an out-of-memory kill
+    status, rec, _ = _one_run(run_all, monkeypatch, tmp_path, 137, None)
+    assert status.startswith("failed") and rec["status"] == "failed" and "not known" in rec["error"]
+
+
+@pytest.mark.baseline_fails(ref="rc0", raises=AttributeError, match=r"scope_counters")
+def test_scope_counters_come_from_the_wrappers_report_and_otherwise_from_systemd(run_all, monkeypatch, tmp_path):
+    scope_counters = run_all.scope_counters
+    report = tmp_path / "r.scope.json"
+    report.write_text(json.dumps({"returncode": -9, "signal": 9, "peak_bytes": int(91.7 * 2**30),
+                                  "events": {"max": 40, "oom": 2, "oom_kill": 1}}))
+    monkeypatch.setattr(run_all, "scope_result", lambda unit: pytest.fail("systemd must not be asked when there is a report"))
+    c = scope_counters("u", report)
+    assert c["peak_gb"] == pytest.approx(91.7) and c["oom_kill"] == 1 and c["limit_hits"] == 2 and c["signal"] == 9
+    # no report (the wrapper was ended with its scope): only systemd's oom-kill result is evidence of a kill
+    monkeypatch.setattr(run_all, "scope_result", lambda unit: ("oom-kill", 38.7))
+    c = run_all.scope_counters("u", tmp_path / "missing.json")
+    assert c["peak_gb"] == 38.7 and c["oom_kill"] == 1 and c["limit_hits"] is None
+    monkeypatch.setattr(run_all, "scope_result", lambda unit: ("success", 90.0))   # the unit was read before systemd ended it
+    assert run_all.scope_counters("u", tmp_path / "missing.json")["oom_kill"] is None
     monkeypatch.setattr(run_all, "scope_result", lambda unit: (None, None))
-    assert run_all.run(_oom_job(), _oom_args(tmp_path, 92), tmp_path / "logs", tmp_path / "raw").startswith("oom")
+    assert run_all.scope_counters("u", tmp_path / "missing.json") is None
+    (tmp_path / "bad.json").write_text("{not json")
+    assert run_all.scope_counters("u", tmp_path / "bad.json") is None
 
 
 @pytest.mark.baseline_fails(ref="rc0", raises=AttributeError, match=r"memory_scope_available")
 def test_without_a_memory_cap_the_run_is_not_wrapped_and_the_scope_check_needs_systemd(run_all, monkeypatch, tmp_path):
+    check = run_all.memory_scope_available
+    monkeypatch.setattr(run_all.shutil, "which", lambda name: None)
+    assert check() is False
+    monkeypatch.undo()
     _FakePopen.calls, _FakePopen.returncode = [], 0
     monkeypatch.setattr(run_all.subprocess, "Popen", _FakePopen)
     run_all.run(_oom_job(), _oom_args(tmp_path, 0), tmp_path / "logs", tmp_path / "raw")
     assert _FakePopen.calls[0][0] == sys.executable
-    monkeypatch.setattr(run_all.shutil, "which", lambda name: None)
-    assert run_all.memory_scope_available() is False
 
 
 @pytest.mark.baseline_fails(ref="rc0", raises=AssertionError, match=r"memory-cap-gb")
@@ -2345,14 +2437,83 @@ def test_driver_memory_cap_defaults_to_three_quarters_of_the_ram_and_reaches_bot
     assert "--memory-cap-gb" in _driver("--help").stdout
 
 
-@pytest.mark.baseline_fails(ref="rc0", raises=AssertionError, match=r"oom")
-def test_preregistration_states_the_per_run_memory_scope_and_the_oom_status():
+@pytest.mark.baseline_fails(ref="rc0", raises=AssertionError, match=r"is missing")
+def test_preregistration_states_the_per_run_memory_scope_and_the_kill_statuses():
+    assert PREREG.exists(), "bench/paper/PREREGISTRATION.md is missing: the per-run memory scope (oom) is not stated"
     t = PREREG.read_text(encoding="utf-8")
     assert "`oom`" in t and "--memory-cap-gb" in t and "MemoryMax" in t, "the per-run memory scope (oom) is not in the template"
+    assert "`killed_external`" in t and "0.9" in t, "the status killed_external and the rule that tells it from oom are not stated"
+    section = t.split("## 11.", 1)[1].split("\n## 12.", 1)[0]
+    assert "killed_external" in section and "run again" in section, "the resume rule is not in section 11"
 
 
-@pytest.mark.baseline_fails(ref="rc0", raises=AssertionError, match=r"cp -f")
+@pytest.mark.baseline_fails(ref="rc0", raises=AssertionError, match=r"killed_external")
+def test_docs_describe_the_kill_statuses_and_the_resume_rule():
+    t = _doc("benchmarks.md")
+    assert "`killed_external`" in t, "docs/benchmarks.md does not describe the status killed_external"
+    assert "`oom`" in t and "--memory-cap-gb" in t and "systemd-oomd" in t and "0.9" in t, "the kill statuses are not described"
+
+
+@pytest.mark.baseline_fails(ref="rc0", raises=AssertionError, match=r"is missing")
 def test_driver_can_continue_a_results_directory_whose_environment_files_are_read_only():
     """Files copied from /proc are read-only; a second pass in the same directory (--stamp) must overwrite them."""
     lines = [ln.strip() for ln in SCRIPT.splitlines() if "cp " in ln and "/proc/" in ln]
-    assert lines and all("cp -f /proc/" in seg for ln in lines for seg in ln.split(";") if "/proc/" in seg), lines
+    assert lines and all("cp -f /proc/" in seg for ln in lines for seg in ln.split(";") if "/proc/" in seg), \
+        f"is missing: the copies from /proc must use cp -f so that a second pass can overwrite them: {lines}"
+
+
+# --------------------------------------------------------------------------- scope_report.py (the in-scope wrapper)
+def _fake_cgroup(tmp_path, events="low 0\nhigh 0\nmax 12\noom 1\noom_kill 1\noom_group_kill 0\n", peak="3221225472\n", mx="3221225472\n"):
+    d = tmp_path / "cg"
+    d.mkdir()
+    for name, text in (("memory.events", events), ("memory.peak", peak), ("memory.max", mx), ("memory.current", "1024\n")):
+        if text is not None:
+            (d / name).write_text(text)
+    return d
+
+
+def _wrap(tmp_path, cg, *command, report="rep.json"):
+    wrapper = REPO / "bench" / "paper" / "scope_report.py"
+    r = subprocess.run([sys.executable, str(wrapper), "--report", str(tmp_path / report), *(["--cgroup", str(cg)] if cg else []),
+                        "--", *command], capture_output=True, text=True, timeout=60)
+    rep = json.loads((tmp_path / report).read_text()) if (tmp_path / report).exists() else None
+    return r, rep
+
+
+@pytest.mark.baseline_fails(ref="rc0", raises=AssertionError, match=r"scope_report\.py is missing")
+def test_scope_report_records_the_counters_of_a_run_killed_by_sigkill(tmp_path):
+    _need("scope_report")
+    cg = _fake_cgroup(tmp_path)
+    r, rep = _wrap(tmp_path, cg, sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGKILL)")
+    assert r.returncode == 137, r.stderr                      # 128 + 9: the driver reads it as a SIGKILL
+    assert rep["returncode"] == -9 and rep["signal"] == 9
+    assert rep["events"] == {"low": 0, "high": 0, "max": 12, "oom": 1, "oom_kill": 1, "oom_group_kill": 0}
+    assert rep["peak_bytes"] == 3 * 2**30 and rep["max_bytes"] == 3 * 2**30 and rep["current_bytes"] == 1024
+
+
+@pytest.mark.baseline_fails(ref="rc0", raises=AssertionError, match=r"scope_report\.py is missing")
+def test_scope_report_passes_the_exit_status_through_and_copes_with_missing_counters(tmp_path):
+    _need("scope_report")
+    cg = _fake_cgroup(tmp_path, events=None, peak=None, mx="max\n")
+    r, rep = _wrap(tmp_path, cg, sys.executable, "-c", "import sys; sys.exit(3)")
+    assert r.returncode == 3 and rep["returncode"] == 3 and rep["signal"] is None
+    assert rep["events"] == {} and rep["peak_bytes"] is None and rep["max_bytes"] is None   # "max" = no limit
+    r, rep = _wrap(tmp_path, None, "no-such-command-in-the-benchmark", report="nocmd.json")
+    assert r.returncode == 127 and rep["returncode"] == 127, "a command that cannot start still leaves a report"
+    r, rep = _wrap(tmp_path, tmp_path / "no-such-cgroup", sys.executable, "-c", "pass", report="nocg.json")
+    assert r.returncode == 0 and rep["peak_bytes"] is None and rep["events"] == {}
+
+
+@pytest.mark.baseline_fails(ref="rc0", raises=AssertionError, match=r"scope_report\.py is missing")
+def test_scope_report_finds_the_cgroup_of_its_own_process(tmp_path):
+    mod = _need("scope_report")
+    root = tmp_path / "fs"
+    (root / "user.slice" / "run.scope").mkdir(parents=True)
+    proc = tmp_path / "cgroup"
+    proc.write_text("0::/user.slice/run.scope\n")
+    assert mod.own_cgroup(str(proc), root) == root / "user.slice" / "run.scope"
+    proc.write_text("12:memory:/old/v1/path\n11:cpu:/x\n")          # cgroup v1: no unified hierarchy
+    assert mod.own_cgroup(str(proc), root) is None
+    proc.write_text("0::/gone.scope\n")
+    assert mod.own_cgroup(str(proc), root) is None
+    assert mod.own_cgroup(str(tmp_path / "no-such-file"), root) is None
